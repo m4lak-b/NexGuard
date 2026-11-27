@@ -1,0 +1,13 @@
+# Camera detector
+ultralytics>=8.3
+opencv-python>=4.8
+numpy
+lap
+yt-dlp            # public live webcams (YouTube and similar pages)
+# Server
+fastapi>=0.110
+uvicorn>=0.29
+cryptography>=42
+# Tests
+pytest
+httpx

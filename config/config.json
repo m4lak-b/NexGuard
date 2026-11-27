@@ -1,0 +1,77 @@
+{
+  "model": "yolo11n.pt",
+  "imgsz": 640,
+  "detection_confidence": 0.35,
+  "uncertain_confidence": 0.55,
+  "confirm_frames": 3,
+  "confirm_seconds": 0.1,
+  "reentry_seconds": 2.0,
+  "zone_overlap": 0.2,
+  "badge_window_seconds": 30,
+  "warmup_seconds": 0,
+  "dedupe_seconds": 3,
+  "alert_cooldown_seconds": 300,
+  "retention_days": 30.0,
+  "zones": [
+    {
+      "id": "server-room",
+      "name": "Server Room",
+      "polygon": [
+        [
+          0.45,
+          0.55
+        ],
+        [
+          0.98,
+          0.55
+        ],
+        [
+          0.98,
+          0.98
+        ],
+        [
+          0.45,
+          0.98
+        ]
+      ],
+      "permitted_hours": [
+        [
+          "08:00",
+          "18:00"
+        ]
+      ],
+      "requires_access_record": true,
+      "animal_response": "Notify"
+    },
+    {
+      "id": "zone-2",
+      "name": "New zone 2",
+      "polygon": [
+        [
+          0.0164,
+          0.0577
+        ],
+        [
+          0.2873,
+          0.0439
+        ],
+        [
+          0.2905,
+          0.9216
+        ],
+        [
+          0.0117,
+          0.9271
+        ]
+      ],
+      "permitted_hours": [
+        [
+          "08:00",
+          "18:00"
+        ]
+      ],
+      "requires_access_record": true,
+      "animal_response": "Notify"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+.venv/
+data/
+config/users.json
+*.pt
+__pycache__/
+.pytest_cache/
+dashboard/node_modules/
+dashboard/.test.cjs
+.DS_Store
+.ruff_cache/

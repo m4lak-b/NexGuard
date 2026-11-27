@@ -1,0 +1,29 @@
+# Runs every test on each push / pull request (GitHub Actions).
+name: tests
+on: [push, pull_request]
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Install (no AI model needed for the tests)
+        run: pip install fastapi uvicorn cryptography httpx pytest numpy opencv-python-headless yt-dlp
+      - name: Unit, security and pipeline tests
+        run: python -m pytest tests -v
+      - name: Agent evaluation (NFR1, NFR3, NFR4)
+        run: python scripts/evaluate_agent.py
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: dashboard } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: npm ci
+      - run: npx tsc -p .
+      - run: npm test
+      - run: npm run build
