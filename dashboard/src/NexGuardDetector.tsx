@@ -340,24 +340,43 @@ function Dashboard(props: NexGuardProps & { me: Me | null; onMe: (me: Me) => voi
   // decision-in-progress
   const [pendingDecision, setPendingDecision] = useState<{ decision: Recommendation; overrideReason?: string } | null>(null);
   const [rcModal, setRcModal] = useState(false);
+  const savingDecision = useRef(false);
+  const [decisionBusy, setDecisionBusy] = useState(false);
 
   const selected = events.find(e => e.id === selectedId) ?? null;
 
-  const updateEvent = (id: string, patch: Partial<EntryEvent>) => {
-    setEvents(prev => prev.map(e => (e.id === id ? { ...e, ...patch } : e)));   // update screen at once
-    if (!server) return;
-    fetch(`/api/events/${encodeURIComponent(id)}/decision`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: patch.status, finalDecision: patch.finalDecision, overrideReason: patch.overrideReason, secondGuard: patch.secondGuard }),
-    }).then(async r => {
-      if (!r.ok) tell(`Decision not saved: ${await errorText(r)}`);
-      refresh();
-    }).catch(() => { tell("Decision not saved: the server could not be reached. Please try again."); refresh(); });
+  const updateEvent = async (id: string, patch: Partial<EntryEvent>): Promise<boolean> => {
+    if (savingDecision.current) return false;
+    savingDecision.current = true;
+    setDecisionBusy(true);
+    try {
+      if (server) {
+        const r = await fetch(`/api/events/${encodeURIComponent(id)}/decision`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: patch.status, finalDecision: patch.finalDecision, overrideReason: patch.overrideReason, secondGuard: patch.secondGuard }),
+        });
+        if (!r.ok) {
+          tell(`Decision not saved: ${await errorText(r)}`);
+          void refresh();
+          return false;
+        }
+      }
+      setEvents(prev => prev.map(e => (e.id === id ? { ...e, ...patch } : e)));
+      if (server) void refresh();
+      return true;
+    } catch {
+      tell("Decision not saved: the server could not be reached. Please try again.");
+      if (server) void refresh();
+      return false;
+    } finally {
+      savingDecision.current = false;
+      setDecisionBusy(false);
+    }
   };
 
-  const record = (decision: Recommendation, extra: Partial<EntryEvent> = {}) => {
+  const record = async (decision: Recommendation, extra: Partial<EntryEvent> = {}) => {
     if (!selected) return;
-    updateEvent(selected.id, { status: "resolved", finalDecision: decision, reviewer, decidedAt: toLocalISO(new Date()), ...extra });
+    if (!await updateEvent(selected.id, { status: "resolved", finalDecision: decision, reviewer, decidedAt: toLocalISO(new Date()), ...extra })) return;
     setPendingDecision({ decision, overrideReason: extra.overrideReason });
     setPage("recorded");
   };
@@ -599,16 +618,16 @@ function Dashboard(props: NexGuardProps & { me: Me | null; onMe: (me: Me) => voi
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
                       {(["Ignore", "Notify", "Escalate"] as Recommendation[]).map(r =>
                         <button key={r} style={{ ...S.btn(r === "Escalate" ? "danger" : "secondary") }}
-                          onClick={() => r === "Escalate" ? (setPendingDecision({ decision: r }), setPage("confirm")) : record(r)}>{r}</button>)}
+                          disabled={decisionBusy} onClick={() => { setPendingDecision({ decision: r }); setPage("change"); }}>{r}</button>)}
                     </div></div>
                 ) : selected.status === "pending" ? (
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                    <button style={S.btn("primary")} onClick={() => {
+                    <button style={S.btn("primary")} disabled={decisionBusy} onClick={() => {
                       if (selected.recommendation === "Request Confirmation") setRcModal(true);
                       else if (selected.recommendation === "Escalate") { setPendingDecision({ decision: "Escalate" }); setPage("confirm"); }
                       else record(selected.recommendation);
                     }}>Accept recommendation</button>
-                    <button style={S.btn("secondary")} onClick={() => setPage("change")}>Choose a different response</button>
+                    <button style={S.btn("secondary")} disabled={decisionBusy} onClick={() => { setPendingDecision(null); setPage("change"); }}>Choose a different response</button>
                   </div>
                 ) : <div>Final decision: {selected.finalDecision && <Badge rec={selected.finalDecision} />} by {selected.reviewer}</div>}
               </div>
@@ -617,17 +636,17 @@ function Dashboard(props: NexGuardProps & { me: Me | null; onMe: (me: Me) => voi
         )}
 
         {page === "change" && selected && (
-          <ChangeResponse ev={selected} onCancel={() => setPage("review")} onSubmit={(decision, reason) => {
+          <ChangeResponse key={selected.id} ev={selected} initialChoice={selected.status === "on_hold" ? pendingDecision?.decision : undefined} busy={decisionBusy} onCancel={() => setPage("review")} onSubmit={async (decision, reason) => {
             if (decision === "Escalate") { setPendingDecision({ decision, overrideReason: reason }); setPage("confirm"); }
             else if (decision === "Request Confirmation") {
-              updateEvent(selected.id, { status: "on_hold", overrideReason: reason, reviewer });
+              if (!await updateEvent(selected.id, { status: "on_hold", overrideReason: reason, reviewer })) return;
               setPendingDecision({ decision, overrideReason: reason }); setPage("recorded");
             } else record(decision, { overrideReason: reason });
           }} />
         )}
 
         {page === "confirm" && selected && pendingDecision && (
-          <ConfirmEscalation ev={selected} onCancel={() => setPage("review")}
+          <ConfirmEscalation ev={selected} busy={decisionBusy} reason={pendingDecision.overrideReason} onCancel={() => setPage("review")}
             onConfirm={guard => record("Escalate", { overrideReason: pendingDecision.overrideReason, secondGuard: guard || undefined })} />
         )}
 
@@ -667,10 +686,11 @@ function Dashboard(props: NexGuardProps & { me: Me | null; onMe: (me: Me) => voi
           <h3 style={{ marginTop: 0 }}>Keep this event on hold?</h3>
           <p>This event will remain in the review queue because it requires human confirmation. Do you want to accept the AI's recommendation or override it?</p>
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-            <button style={S.btn("secondary")} onClick={() => { setRcModal(false); setPage("change"); }}>Override response</button>
-            <button style={S.btn("primary")} onClick={() => {
-              updateEvent(selected.id, { status: "on_hold", reviewer });
-              setRcModal(false); setPendingDecision({ decision: "Request Confirmation" }); setPage("recorded");
+            <button style={S.btn("secondary")} disabled={decisionBusy} onClick={() => { setRcModal(false); setPendingDecision(null); setPage("change"); }}>Override response</button>
+            <button style={S.btn("primary")} disabled={decisionBusy} onClick={async () => {
+              const saved = await updateEvent(selected.id, { status: "on_hold", reviewer });
+              setRcModal(false);
+              if (saved) { setPendingDecision({ decision: "Request Confirmation" }); setPage("recorded"); }
             }}>OK, keep on hold</button>
           </div>
         </Modal>
@@ -855,14 +875,14 @@ function ChangePassword({ onClose, onChanged }: { onClose: () => void; onChanged
   );
 }
 
-function ChangeResponse({ ev, onCancel, onSubmit }: { ev: EntryEvent; onCancel: () => void; onSubmit: (r: Recommendation, reason: string) => void }) {
-  const options = overrideResponses(ev.recommendation);
-  const [choice, setChoice] = useState<Recommendation | null>(null);
+function ChangeResponse({ ev, initialChoice, busy, onCancel, onSubmit }: { ev: EntryEvent; initialChoice?: Recommendation; busy: boolean; onCancel: () => void; onSubmit: (r: Recommendation, reason: string) => void }) {
+  const options: Recommendation[] = ev.status === "on_hold" ? ["Ignore", "Notify", "Escalate"] : overrideResponses(ev.recommendation);
+  const [choice, setChoice] = useState<Recommendation | null>(initialChoice && options.includes(initialChoice) ? initialChoice : null);
   const [reason, setReason] = useState("");
   return (
     <section style={{ ...S.card, maxWidth: 640, margin: "0 auto" }}>
-      <h2 style={S.h2}>Change Response</h2>
-      <p style={{ fontSize: 14 }}>The AI recommended <Badge rec={ev.recommendation} />. Choose a different final response: <b>Ignore</b> or <b>Escalate</b>.</p>
+      <h2 style={S.h2}>{ev.status === "on_hold" ? "Confirm a final response" : "Change Response"}</h2>
+      <p style={{ fontSize: 14 }}>The AI recommended <Badge rec={ev.recommendation} />. Choose a response and explain your decision.</p>
       <div style={{ display: "grid", gap: 8, margin: "14px 0" }}>
         {options.map(r => (
           <label key={r} style={{ display: "flex", gap: 10, alignItems: "center", padding: 12, borderRadius: 8, cursor: "pointer", border: `2px solid ${choice === r ? REC_COLOR[r] : "#EAECF0"}` }}>
@@ -873,23 +893,24 @@ function ChangeResponse({ ev, onCancel, onSubmit }: { ev: EntryEvent; onCancel: 
       <textarea aria-label="Override reason" value={reason} onChange={e => setReason(e.target.value)} rows={3} style={{ ...S.input, marginTop: 6 }} placeholder="e.g. Maintenance staff on the approved schedule" />
       <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 14 }}>
         <button style={S.btn("secondary")} onClick={onCancel}>Cancel</button>
-        <button style={{ ...S.btn("primary"), opacity: choice && reason.trim() ? 1 : 0.5 }} disabled={!choice || !reason.trim()} onClick={() => choice && onSubmit(choice, reason.trim())}>Submit decision</button>
+        <button style={{ ...S.btn("primary"), opacity: choice && reason.trim() && !busy ? 1 : 0.5 }} disabled={busy || !choice || !reason.trim()} onClick={() => choice && onSubmit(choice, reason.trim())}>{busy ? "Saving…" : "Submit decision"}</button>
       </div>
     </section>
   );
 }
 
-function ConfirmEscalation({ ev, onCancel, onConfirm }: { ev: EntryEvent; onCancel: () => void; onConfirm: (secondGuard: string) => void }) {
+function ConfirmEscalation({ ev, busy, reason, onCancel, onConfirm }: { ev: EntryEvent; busy: boolean; reason?: string; onCancel: () => void; onConfirm: (secondGuard: string) => void }) {
   const [guard, setGuard] = useState("");
   return (
     <section style={{ ...S.card, maxWidth: 560, margin: "40px auto" }}>
       <h2 style={{ ...S.h2, color: REC_COLOR.Escalate }}>Confirm escalation</h2>
       <p style={{ fontSize: 15 }}>You are about to escalate the <b>{ev.category}</b> entry into <b>{ev.zoneName}</b> at {hms(new Date(ev.timestamp))}. NexGuard does not take any action itself – your security team will respond according to procedure.</p>
+      {reason && <div style={{ marginBottom: 12 }}><div style={S.label}>Officer justification</div><p style={{ whiteSpace: "pre-wrap" }}>{reason}</p></div>}
       <div style={S.label}>Second authorized guard (optional)</div>
       <input aria-label="Second guard" value={guard} onChange={e => setGuard(e.target.value)} style={{ ...S.input, margin: "6px 0 16px" }} placeholder="Name of confirming guard" />
       <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
         <button style={S.btn("secondary")} onClick={onCancel}>Cancel</button>
-        <button style={S.btn("danger")} onClick={() => onConfirm(guard.trim())}>Confirm escalation</button>
+        <button style={S.btn("danger")} disabled={busy} onClick={() => onConfirm(guard.trim())}>{busy ? "Saving…" : "Confirm escalation"}</button>
       </div>
     </section>
   );
