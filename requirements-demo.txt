@@ -1,0 +1,9 @@
+# Browser-camera demo and automated backend tests (no PyTorch / Python YOLO needed).
+fastapi>=0.110
+uvicorn>=0.29
+cryptography>=42
+httpx
+pytest
+numpy
+opencv-python-headless>=4.8
+yt-dlp

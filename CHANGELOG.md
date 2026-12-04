@@ -1,4 +1,141 @@
+# Implementation & Testing submission — 2026-12-04
+
+- First-run account passwords are generated or configured via environment variables; test-only credentials remain isolated in fixtures.
+- Removed private runtime data, camera/account files, local keys, local virtual environment and the original street footage from the public release.
+- Standardized the shipped demo zone and empty synthetic badge records; added a lightweight Windows demo launcher.
+- Made the labelled recommendation evaluation independent of edited live zones and added an exit status for failing evaluation targets.
+- Added testing notes and course/team documentation. Core detector and officer decision logic remain unchanged.
+
 # Changelog
+
+## 1.5.0 – 30 November 2026: time in zone, two snapshots, several cameras, desktop and WhatsApp alerts
+
+Tests: 139 Python (was 110), 28 dashboard (was 20).
+
+- **🎞 Event video clips**: 5 s before to 10 s after each entry, from the browser camera and from
+  the cameras of the Cameras page (≈8 pictures/s, 640 px, with zones and boxes), encrypted and
+  deleted with the event. Played in Review Event (timeline with the entry marked, slow motion) and
+  downloadable as MP4 (`GET /api/clips/{id}?format=mp4`). New `nexguard/clips.py`; browser clips are
+  sent to `POST /api/events/{id}/clip`. The dashboard refreshes when a clip arrives.
+- **Decision History search and filters**: text, dates, zone, camera, AI recommendation, final
+  decision, officer, overridden only, with video; rows open the event; exports follow the filters.
+- **📊 Statistics page** (chief and admins): key figures, entries per day by AI recommendation, by
+  zone, camera and hour, officers' decisions and response times; today / 7 / 30 / 90 days.
+- **📄 Daily report**: printable page (Save as PDF), sent on WhatsApp by hand or every day at a set
+  time (`/api/reports/daily`, `/api/reports/daily/page`, `/api/reports/daily/send`,
+  `/api/reports/schedule`). New `nexguard/report.py`. Camera problems are now logged
+  (`camera_problem` in the audit log) for the report.
+- **🗺 Floor plan** (Cameras page): building plan with draggable camera and zone markers that pulse
+  red after an entry and show the events waiting (`/api/floorplan`, picture stored encrypted).
+
+- **Fix: no alerts during work time for staff.** While 👷 work time is active, people in the zones
+  are no longer reported when it is outside the zone's own permitted hours (work time 08:00–23:00
+  with a zone open 08:00–18:00 alerted at 19:00). After work hours the zone's hours and badge rule
+  apply again. New per-zone switch **👷 During work time** (`work_time_allowed`, on by default):
+  switched off, the zone stays watched during work time (e.g. a door no one may go through).
+
+- **📺 Video wall in Live Detection**: one screen per camera watched by NexGuard, with its people
+  boxes and zones, name, location, LIVE / STARTING / PROBLEM, and its number of events. The grid
+  follows the number of cameras (1 → full width, 2 → side by side, 3–4 → 2×2, 5–9 → 3 columns,
+  more → 4); click a screen to enlarge it. A screen turns red for 20 s after someone enters a zone,
+  and says so when its camera stops answering. Cameras that are off are listed above the wall with
+  a ▶ button (admins and chiefs). Each detector writes its latest picture (encrypted, only the
+  last one, ≈5 per second, at most 960 px wide) only while someone is looking at it; the dashboard
+  fetches it from `GET /api/cameras/{id}/frame`. The picture is deleted when the camera stops. The
+  browser's own camera stays below the wall.
+
+- **🚪 Door zones**, next to area zones: a door is drawn as the 4 corners of its frame (the top of
+  the door and the threshold on the floor). Someone going through the door (feet on the threshold
+  or beyond it, between the posts, at the size of a person at the door) is reported; someone walking
+  past in front of it (feet closer to the camera, taller than the door) is not. Areas and doors work
+  together on the same picture, in the browser and in the Python detector (same rule), and use the
+  same allowed hours, badge rule, time in zone and alerts. Settings: **＋ Add an area** /
+  **🚪 Add a door**, and an Area / Door switch for each zone; doors are drawn as a frame with a thick
+  threshold line. `"kind": "door"` in `config.json` (zones without it are areas).
+
+- **📹 Cameras page**: admins and the chief of security add, edit and remove cameras (name,
+  location, a network security camera address or a camera of this computer, the zones it watches,
+  live window on/off) and start or stop each one. **Several cameras are watched at the same time**,
+  each by its own `nexguard.detector` process (`--camera-id`, `--camera-name`, `--zones`); cameras
+  that were watching start again after a server restart. One camera can't be watched twice. Each
+  card shows its state, since when and by whom, its events and problems in plain words. Officers see
+  the list. Events carry the camera's name (`camera`), shown in Events to Review, Review Event,
+  Decision History, the CSV export and phone alerts; browser events use the browser camera's name.
+  API: `GET/POST /api/cameras`, `PUT/DELETE /api/cameras/{id}`, `POST /api/cameras/{id}/start|stop`
+  (replaces `/api/detector`). Kept in `config/cameras.json` (not in git); passwords in addresses are
+  never shown and are kept when a camera is edited. All changes are in the audit log.
+
+- **Time in zone**: after an entry is reported, the person is followed while they stay. The browser
+  camera and the Python detector send the time in zone every 5 s and when the person leaves
+  (`POST /api/events/{id}/stay`; the detector writes it directly), so Events to Review and Review
+  Event show "42 s (still inside)", "1 min 05 s" or "at least 12 s (camera stopped)". The live view
+  shows ⏱ on the person's label.
+- **Long stays are escalated**: a person still inside after `stay_escalate_seconds` (60 s, 0 = off)
+  makes the event **Escalate**; the reason says how long they stayed and what was recommended at
+  first. The server applies it while the event is undecided (a decided event keeps what the officer
+  saw), and the decision log records the raised recommendation, so accepting it is not an override.
+  Walking through a zone by mistake and staying in it are different situations.
+- **Two snapshots per event**: ① when the person enters, ② `second_snapshot_seconds` (2 s) later
+  while they are inside, or as they leave if they leave sooner. Both are shown in Events to Review and
+  Review Event, encrypted like the first, and deleted with the event.
+- **🖥 Desktop alerts** (header button, per browser): a system notification for each new event,
+  each escalation and each reminder while NexGuard is in another tab or app. Clicking it opens the
+  event.
+- **💬 WhatsApp alerts (optional)**, with Meta's WhatsApp Cloud API: the admin pastes the Phone
+  number ID and access token and adds the officers' phones in Settings → Alerts; NexGuard checks them
+  and sends each phone a test message (result per phone). The server then sends a message with the
+  entry snapshot for each new event, a message when an event is escalated, and reminders. Optional
+  approved message template for phones that did not write in the last 24 hours. Kept in
+  `config/whatsapp.json` (not in git); phone numbers and token details are shown to admins only.
+  (Replaces the Telegram alerts of the first 1.5.0 builds.)
+- **🪞 Mirror view**: the computer's own camera is shown like a mirror (FaceTime, Photo Booth): your
+  right hand is on the right of the picture, not the left. Security cameras, other cameras and video
+  files stay as filmed. The picture is flipped before the AI analyses it, so boxes, zone, snapshots
+  and the zone editor all match. Browser: chosen automatically from the camera's name, with a
+  **🪞 Mirror** switch remembered per camera. Python detector: on for `--source 0`, `--mirror on|off`.
+- **Chief of security** rank (`--role chief`; initial account chief1 (password now generated or configured through the environment), added once when no
+  chief exists). Admins and chiefs switch **👷 Work time**, from the header or from the new Work time
+  card in Settings (with who changed it last); officers can't. Chiefs see Work time and Alerts in
+  Settings; zones and timings stay admin-only.
+- **No code in the app**: the Python command card, the demo-password banner and every command or
+  file name shown to users are gone. Phone alerts are connected in Settings → Alerts, and the time-in-zone and reminder timings are set in Settings.
+- **Work hours for 👷 Work time**: start, end and days (night shifts too) in a Work time panel in
+  Settings, plus the ON/OFF switch, which works at any moment, also during work hours. Work time is
+  active only when switched on and inside its hours (`work_time` in `config.json`; older configs with
+  `work_time_mode` keep working). The header shows the live date and time (30/11/2026 15:47) and
+  "Work time: ON until 17:00"; the panel says when it is active or when it starts next.
+- **Settings**: one **💾 Save changes** bar at the top, which stays visible while scrolling and saves
+  the work hours and (admins) zones, timings and cleanup. Dates are shown day/month/year.
+- **Several zones at once in the browser camera**: every zone is watched at the same time (before,
+  only the zone chosen in the list), each drawn in its own colour with its name; a person in two
+  zones creates an event for each, with separate time in zone and cooldown. "Zone: … only" still
+  watches one. The Python detector already watched every zone. The zone zoom covers all zones.
+- **New zone editor**: all zones on one camera picture (📷 take a picture or upload one), drag
+  corners, move a whole zone, ＋ to add a corner, double-click to remove one, or draw a new shape;
+  zone list with colours and rules; name, allowed hours (or all day) and a badge switch. A shape whose
+  sides would cross goes back, and Save refuses zones without a name or with a broken shape. The zone
+  ID and the animal setting are no longer shown (people only). The camera picture is only kept while
+  Settings is open (✕ Remove picture to drop it): it is never saved, and the editor no longer shows
+  old event pictures; a picture remembered by the earlier version is deleted.
+- **No more browser pop-ups**: 👷 Work time switches at once (no question); clearing events, turning
+  off phone alerts and signing out (🛡️ NexGuard logo → login screen) ask in NexGuard's own dialog;
+  errors appear as messages at the top of the page; deleting a zone in Settings asks nothing (it only
+  applies on 💾 Save changes).
+- **One AI: YOLO11n.** COCO-SSD is removed (code, model choice and the
+  `@tensorflow-models/coco-ssd` package). Browsers without WebGPU run YOLO11n on the processor
+  (WebAssembly; ~7 analyses a second on an M1 Pro, same people found) instead of falling back to
+  another model. TensorFlow.js stays for body outlines only.
+- **Product look**: footer "NexGuard 1.5 · © 2026 NexGuard", tab icon, a one-line header with an account menu (Change password, Log out), a LIVE
+  badge instead of frame-rate figures (they show when pointing at it), and product wording ("Live
+  camera", "Analyse a video", "Detection ready"); model names are no longer shown.
+- **New look**: refreshed design across the app (header gradient, softer cards with borders, rounded
+  inputs with a focus ring, buttons with hover and press states, table row highlight, badges with a
+  coloured dot, custom drop-downs). The Alerts panel is two cards, Desktop alerts with an on/off
+  switch and Phone alerts with numbered set-up steps, a show/hide token field and a picture switch.
+  Events to Review shows "Person" and a compact "Review →" button.
+- **Instant settings**: the event push (`/api/events/stream`) also tells dashboards when
+  `config.json` changes, so turning 👷 Work time on or off shows in every browser at once (it took up
+  to 30 s). New events already arrived instantly through this push.
 
 ## 1.4.0 – 27 November 2026: test with this computer's camera, in any browser
 
@@ -45,6 +182,62 @@ Safari itself could not be automated here; please try it there.
   ones, and is recorded in the audit log (`POST /api/admin/events/clear-review`).
 
 Tests: 108 Python, 13 dashboard.
+
+### Later the same day
+- **Body shapes**: "Show body shape" (on by default) outlines each person's body instead of only a
+  box. MediaPipe Selfie Segmentation (256×256, shipped in `dashboard/public/models`) runs on a square
+  cut around each person box (up to 6 people, all in one batch), so distant people get the same detail
+  as close ones and each person gets their own outline. Outlines are refreshed at most every 60 ms and
+  follow the gliding box in between; snapshots include them. The zone rule still uses the box.
+  Cost on an M1 Pro with 3 people: at most 23 analyses a second (30 without shapes, 19 when refreshed on
+  every analysis).
+- Only the "People in view" counter is shown. The clear button explains when the server must be
+  restarted (old server: HTTP 404/405).
+
+- **YOLO11n in the browser** (now the default AI): the Python detector's model, exported to ONNX
+  (640×384 input) and run with onnxruntime-web on WebGPU. Measured on the 135 pictures of the demo clip
+  (full and 2× zoomed), against YOLO11x at 1280 px as the reference (419 people):
+
+  | AI in the browser | People found | Closer people found | Wrong boxes | Time per picture (M1 Pro) |
+  |---|---|---|---|---|
+  | YOLO11n (WebGPU) | 88.0% | 97.8% | 0.9% | 18 ms |
+  | COCO-SSD mobilenet_v2 (before) | 51.2% | 47.3% | 0% | 34 ms |
+  | COCO-SSD lite | 50.6% | 46.2% | 0% | 22 ms |
+
+  The reference is also a YOLO model, which favours YOLO11n somewhat; the gap is too large for that to
+  explain it. Live, the AI reaches ~60 analyses a second (~40 with body shapes on), against ~30 (~23)
+  with COCO-SSD. Without WebGPU the camera falls back to COCO-SSD with a note. The server now sends
+  `.wasm` and `.onnx` files with the right types on every system.
+
+- **👷 Work time** button (admins): while on, people in a zone during its permitted hours are not
+  reported (employees at work), badge or not; after hours they still are. Stored as `work_time_mode`
+  in `config.json`, so the Python detector picks it up without a restart; `PUT /api/admin/work-time`;
+  each switch is in the audit log; a banner shows it to every user. A browser event that isn't
+  reported now says why (work time, or authorized entry).
+- **Reminders**: a pending event untreated after 5 minutes (`reminder_minutes`) shows a ⏰ card with a
+  chime and "(⏰ n)" in the tab title, again every 5 minutes until it is decided or put on hold. Events
+  now include `recordedAt` (when the server stored them).
+- `test_server_decides_browser_event_response` read the zone name from the shipped config instead of
+  expecting "Server Room" (the zone had been renamed in Settings).
+
+- **People only, and fewer people missed in the zone**: the browser and the Python detector look
+  for people only (the phone class stays to remove phone-shaped false "people"); "Show other
+  objects" is gone. YOLO in the browser starts following a person at score 0.25 (was 0.35) and
+  analyses the restricted zone a second time, enlarged, when it covers under 45% of the picture.
+  Measured on 270 pictures of the demo clip (normal, darkened with noise, people at half size),
+  YOLO11x as the reference, people in a test zone:
+
+  | Setting | Normal | Night | Far | "People" in the zone that aren't |
+  |---|---|---|---|---|
+  | Before (0.35) | 85.4% | 92.0% | 74.3% | 10 |
+  | 0.25 + zone zoom | 92.7% | 96.9% | 88.1% | 24 |
+
+  Through the tracker and the 3-frame rule, every person who entered was alerted (12/12; before 11/12,
+  the miss being a distant person), and no alert was on something that isn't a person; the extra
+  wrong boxes are single pictures that never reach 3. Brightening dark pictures before the AI was
+  tried and did not help (YOLO already copes with dark pictures), so it was left out.
+
+Tests: 110 Python, 20 dashboard.
 
 ### Other
 - On a Mac, the built-in camera is chosen rather than a nearby iPhone (Continuity Camera); a camera

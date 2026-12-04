@@ -21,7 +21,11 @@ sys.path.insert(0, str(ROOT))
 from nexguard.decision_engine import AccessRecords, EntryEvent, recommend  # noqa: E402
 
 CFG = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-ZONE = CFG["zones"][0]
+# This labelled dataset uses server-room records and a fixed 08:00–18:00 schedule.
+# Keep its evaluation context stable when an administrator edits their live camera zones.
+ZONE = {"id": "server-room", "name": "Server Room", "permitted_hours": [["08:00", "18:00"]],
+        "requires_access_record": True, "animal_response": "Notify"}
+CFG.update(uncertain_confidence=0.55, badge_window_seconds=30)
 path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "tests" / "fixtures" / "labelled_cases.csv"
 yes = lambda v: v.strip().lower() in ("yes", "true", "1")  # noqa: E731
 
@@ -42,6 +46,8 @@ for c, got, _ in rows:
     print(f"{c['case_id']:5} {c['expected']:22} {got:22} {ok}   {c['description']}")
 
 n = len(rows)
+if not n:
+    raise SystemExit("No labelled cases found")
 correct = sum(got == c["expected"] for c, got, _ in rows)
 unc = [(c, got) for c, got, _ in rows if yes(c["uncertain_case"])]
 unc_ok = sum(got == "Request Confirmation" for _, got in unc)
@@ -52,3 +58,7 @@ print(f"  NFR3 recommendation accuracy : {correct}/{n} = {correct / n:.0%}  (tar
 print(f"  NFR4 safe uncertainty        : {unc_ok}/{len(unc)} = {unc_ok / max(1, len(unc)):.0%}  (target ≥ 95%)")
 print(f"  NFR1 decision time (p95)     : {p95:.3f} ms for the rules; add ~{CFG['confirm_frames']} frames "
       f"of video to confirm a crossing (target ≤ 5 s)")
+
+# Fail CI when a supplied dataset does not meet the documented regression targets.
+if correct / n < 0.90 or (unc and unc_ok / len(unc) < 0.95):
+    raise SystemExit(1)

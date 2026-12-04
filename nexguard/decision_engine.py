@@ -51,6 +51,7 @@ class EntryEvent:
     snapshot: str = ""             # file name of the encrypted evidence image
     recorded_at: str = ""          # real time the event was written (retention)
     latency_ms: float = 0.0        # crossing confirmed -> recommendation (NFR1)
+    camera: str = ""               # name of the camera that saw it (Cameras page)
 
 
 def _parse_hhmm(s: str) -> dtime:
@@ -100,10 +101,45 @@ class AccessRecords:
         return granted, denied
 
 
+DEFAULT_WORK_TIME = {"enabled": False, "start": "08:00", "end": "18:00", "days": [0, 1, 2, 3, 4, 5, 6]}
+
+
+def work_time_settings(cfg: dict) -> dict:
+    """👷 Work time: {enabled, start, end, days (0 = Monday)}. Configs from before the schedule
+    only had `work_time_mode` (on/off): it becomes the switch, with the default schedule."""
+    wt = cfg.get("work_time")
+    if isinstance(wt, dict):
+        return {**DEFAULT_WORK_TIME, **{k: wt[k] for k in DEFAULT_WORK_TIME if k in wt}}
+    return {**DEFAULT_WORK_TIME, "enabled": bool(cfg.get("work_time_mode", False))}
+
+
+def work_time_active(ts: datetime, cfg: dict) -> bool:
+    """True when work time is switched on AND `ts` is inside its schedule (start-end on one of
+    its days; an end before the start runs past midnight; start = end means all day)."""
+    w = work_time_settings(cfg)
+    if not w["enabled"]:
+        return False
+    start, end, t = _parse_hhmm(w["start"]), _parse_hhmm(w["end"]), ts.time()
+    if start == end:
+        return ts.weekday() in w["days"]
+    if start < end:
+        return ts.weekday() in w["days"] and start <= t < end
+    if t >= start:                                   # overnight: evening part belongs to today
+        return ts.weekday() in w["days"]
+    return t < end and (ts.weekday() - 1) % 7 in w["days"]   # after midnight: the shift began yesterday
+
+
 def should_report_entry(category: str, ts: datetime, zone: dict,
                         records: AccessRecords, cfg: dict) -> bool:
-    """Report only human entries lacking authorization or occurring outside permitted hours."""
+    """Report only human entries lacking authorization or occurring outside permitted hours.
+
+    Work time (`cfg["work_time"]`, the dashboard's 👷 button and schedule): while it is switched on
+    and the time is inside its work hours, staff are allowed in the zones, so nobody is reported,
+    badge or not, whatever the zone's own permitted hours (those apply outside work time). A zone
+    with `work_time_allowed: false` (e.g. a door no one may go through) is watched as usual."""
     if category != "human":
+        return False
+    if work_time_active(ts, cfg) and zone.get("work_time_allowed", True):
         return False
     if not within_permitted_hours(ts, zone.get("permitted_hours", [])):
         return True
@@ -182,3 +218,27 @@ def recommend(event: EntryEvent, zone: dict, records: AccessRecords,
                           "access record (possible tailgating).", evidence)
     return ("Escalate", "Entry outside permitted hours with no valid authorization.",
             evidence)
+
+
+def format_stay(seconds: float) -> str:
+    """42 s, 1 min 05 s, 1 h 02 min"""
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
+
+
+def escalate_long_stay(recommendation: str, reason: str, evidence: list, category: str,
+                       stay_seconds: float | None, limit_seconds: float) -> tuple[str, str, list]:
+    """A person who stays in a restricted zone longer than `limit_seconds` (config
+    `stay_escalate_seconds`, 0 = off) is escalated: walking through by mistake and staying
+    inside are different situations. Only raises the response, never lowers it."""
+    if (category != "human" or not limit_seconds or stay_seconds is None
+            or stay_seconds < limit_seconds or recommendation == "Escalate"):
+        return recommendation, reason, evidence
+    fact = (f"Stayed in the zone for {format_stay(stay_seconds)}, longer than the "
+            f"{format_stay(limit_seconds)} limit.")
+    return ("Escalate", f"{fact} Recommended at first: {recommendation}. {reason}",
+            [*evidence, f"time in zone: {format_stay(stay_seconds)} (limit {format_stay(limit_seconds)})"])
