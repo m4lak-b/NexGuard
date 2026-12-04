@@ -4,7 +4,7 @@
  * tested by tests/browserDetection.test.ts.
  */
 
-/** Raw detection, COCO-SSD format: bbox = [x, y, width, height] in video pixels */
+/** Raw detection: bbox = [x, y, width, height] in video pixels, class = COCO class name */
 export interface Detection { bbox: [number, number, number, number]; class: string; score: number }
 
 export interface BrowserConfig {
@@ -178,25 +178,72 @@ export function personInZone(box: number[], poly: [number, number][], overlap = 
   return overlap > 0 && area > 0 && areaInside(box, poly) >= overlap * area - 1e-6;
 }
 
+/** Restricted zone kinds: an area on the floor, or a door frame (4 corners) no one should go through. */
+export type ZoneKind = "area" | "door";
+// same values as the Python detector (DOOR_BEYOND, DOOR_FRONT, DOOR_TALLER)
+const DOOR_BEYOND = 0.6, DOOR_FRONT = 0.1, DOOR_TALLER = 1.3;
+
+/** [top-left, top-right, bottom-left, bottom-right] of a door drawn with 4 corners; the bottom two
+ *  are the threshold on the floor. */
+export function doorFrame(poly: [number, number][]) {
+  const pts = [...poly].sort((a, b) => a[1] - b[1]);
+  const [tl, tr] = pts.slice(0, 2).sort((a, b) => a[0] - b[0]), [bl, br] = pts.slice(2).sort((a, b) => a[0] - b[0]);
+  return [tl, tr, bl, br] as const;
+}
+const xAt = (a: [number, number], b: [number, number], y: number) => (b[1] === a[1] ? a[0] : a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]));
+
+/** In a door when standing in its opening: feet on the threshold or just beyond it (going through),
+ *  between the posts, at the size of a person at the door. Someone walking past in front of the door
+ *  has their feet lower in the picture and looks taller than the door. Same rule as the Python detector. */
+export function personInDoor(box: number[], poly: [number, number][]): boolean {
+  if (poly.length !== 4) return false;
+  const [tl, tr, bl, br] = doorFrame(poly);
+  const doorH = ((bl[1] - tl[1]) + (br[1] - tr[1])) / 2;
+  if (doorH <= 0) return false;
+  const [ax, ay] = anchorOf(box);
+  const k = br[0] !== bl[0] ? Math.min(1, Math.max(0, (ax - bl[0]) / (br[0] - bl[0]))) : 0.5;
+  const threshold = bl[1] + (br[1] - bl[1]) * k;
+  if (ay < threshold - DOOR_BEYOND * doorH || ay > threshold + DOOR_FRONT * doorH) return false;
+  const left = xAt(tl, bl, ay), right = xAt(tr, br, ay);
+  if (ax < left || ax > right || box[3] - box[1] > DOOR_TALLER * doorH) return false;
+  return Math.max(0, Math.min(box[2], right) - Math.max(box[0], left)) >= 0.5 * (box[2] - box[0]);
+}
+
+/** Area zones and door zones. */
+export function inZone(box: number[], poly: [number, number][], kind: ZoneKind = "area", overlap = BROWSER_CONFIG.zoneOverlap) {
+  return kind === "door" ? personInDoor(box, poly) : personInZone(box, poly, overlap);
+}
+
 const EDGE_GRACE_SECONDS = 1;
 /** Update the tracks seen in one analysed picture; return those whose entry is confirmed now.
  *  People first seen inside are reported too (the event says so, and the server then asks an
  *  officer to confirm). `now` is in seconds; `runStart` is when monitoring started. */
-export function crossingsInFrame(seen: Track[], poly: [number, number][], now: number, cfg: BrowserConfig = BROWSER_CONFIG, runStart = 0): Track[] {
+/** Where a person stands with respect to ONE zone. A Track holds it for a single zone; with
+ *  several zones on the same picture, each (person, zone) pair gets its own (see `state`). */
+export interface ZoneState {
+  insideStreak: number; insideSince: number; outsideSeen: boolean; reported: boolean; reportedAt: number;
+  outsideSince: number | null;
+}
+export const newZoneState = (): ZoneState =>
+  ({ insideStreak: 0, insideSince: 0, outsideSeen: false, reported: false, reportedAt: -Infinity, outsideSince: null });
+
+export function crossingsInFrame(seen: Track[], poly: [number, number][], now: number, cfg: BrowserConfig = BROWSER_CONFIG, runStart = 0,
+                                 state: (t: Track) => ZoneState = t => t, kind: ZoneKind = "area"): Track[] {
   const confirmed: Track[] = [];
   for (const t of seen) {
+    const st = state(t);
     // came into view at the image edge after the first second: they walked in
-    if (t.sightings === 1 && t.partial && now - runStart >= EDGE_GRACE_SECONDS) t.outsideSeen = true;
-    if (!personInZone(t.box, poly, cfg.zoneOverlap)) {
-      t.outsideSeen = true; t.insideStreak = 0;
-      if (t.outsideSince === null) t.outsideSince = now;
-      if (t.reported && now - t.outsideSince >= cfg.reentrySeconds && now - t.reportedAt >= cfg.cooldownSeconds) t.reported = false;
+    if (t.sightings === 1 && t.partial && now - runStart >= EDGE_GRACE_SECONDS) st.outsideSeen = true;
+    if (!inZone(t.box, poly, kind, cfg.zoneOverlap)) {
+      st.outsideSeen = true; st.insideStreak = 0;
+      if (st.outsideSince === null) st.outsideSince = now;
+      if (st.reported && now - st.outsideSince >= cfg.reentrySeconds && now - st.reportedAt >= cfg.cooldownSeconds) st.reported = false;
       continue;
     }
-    t.outsideSince = null;
-    if (t.insideStreak++ === 0) t.insideSince = now;
-    const longEnough = cfg.confirmSeconds > 0 && t.insideStreak >= 2 && now - t.insideSince >= cfg.confirmSeconds - 1e-6;
-    if (!t.reported && (t.insideStreak >= cfg.confirmFrames || longEnough)) { t.reported = true; t.reportedAt = now; confirmed.push(t); }
+    st.outsideSince = null;
+    if (st.insideStreak++ === 0) st.insideSince = now;
+    const longEnough = cfg.confirmSeconds > 0 && st.insideStreak >= 2 && now - st.insideSince >= cfg.confirmSeconds - 1e-6;
+    if (!st.reported && (st.insideStreak >= cfg.confirmFrames || longEnough)) { st.reported = true; st.reportedAt = now; confirmed.push(t); }
   }
   return confirmed;
 }
@@ -224,4 +271,13 @@ export class FrameGate {
  *  analyses about one picture a second), so boxes don't blink off between analyses. */
 export function boxHoldSeconds(analysisIntervalS: number) {
   return Math.min(3, Math.max(0.5, 3 * analysisIntervalS));
+}
+
+/** Mirror view. A camera that faces you (a laptop's built-in camera, FaceTime HD, a front camera)
+ *  is shown like a mirror, as FaceTime and Photo Booth do: raise your right hand and it is on the
+ *  right of the picture. Security cameras, other cameras and video files are shown as filmed
+ *  (the camera's left is on the left). The browser camera can be switched with "Mirror". */
+export function autoMirror(label: string, facingMode?: string): boolean {
+  if (/facetime|built-?in|integr|front|intern|isight/i.test(label)) return true;
+  return facingMode === "user" && !/usb|ip ?cam|security|cctv|capture|hdmi|obs|virtual|iphone/i.test(label);
 }

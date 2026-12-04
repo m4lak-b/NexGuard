@@ -119,3 +119,53 @@ if __name__ == "__main__":
             failed += 1; print("FAIL", t.__name__)
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     sys.exit(failed)
+
+
+def test_work_time_lets_staff_in_whatever_the_zone_hours():
+    """👷 Work time: while it is active, staff in the zones are not reported, badge or not, also
+    outside the zone's own permitted hours (work time 08:00-23:00, zone open 08:00-18:00, 19:18:
+    not an alert). After work time the zone's hours and badges apply again. A zone set to stay
+    watched during work time (a door no one may use) still reports."""
+    work = {**CFG, "work_time": {"enabled": True, "start": "08:00", "end": "23:00", "days": [0, 1, 2, 3, 4]}}
+    no_badges = AccessRecords([])
+    wed = lambda h, m=0: datetime(2026, 11, 25, h, m)                                                # a Wednesday
+    assert should_report_entry("human", wed(10), ZONE, no_badges, CFG)                               # off: tailgating
+    assert not should_report_entry("human", wed(10), ZONE, no_badges, work)
+    assert not should_report_entry("human", wed(10), ZONE, AccessRecords(None), work)
+    assert not should_report_entry("human", wed(19, 18), ZONE, no_badges, work)                      # after the zone's hours
+    assert not should_report_entry("human", wed(10), {**ZONE, "permitted_hours": []}, no_badges, work)
+    assert should_report_entry("human", wed(23, 30), ZONE, no_badges, work)                          # after work time
+    assert should_report_entry("human", datetime(2026, 11, 28, 10, 0), ZONE, no_badges, work)        # Saturday
+    door = {**ZONE, "work_time_allowed": False}
+    assert should_report_entry("human", wed(19, 18), door, no_badges, work)                          # watched anyway
+    assert should_report_entry("human", wed(10), door, no_badges, work)                              # no badge: as usual
+    assert should_report_entry("human", wed(10), {**ZONE, "permitted_hours": []}, no_badges, {**CFG, "work_time_mode": True}) is False
+
+
+def test_long_stay_escalates_only_people_past_the_limit():
+    from nexguard.decision_engine import escalate_long_stay, format_stay
+    base = ("Notify", "No badge.", ["e"])
+    assert escalate_long_stay(*base, "human", 59, 60) == base
+    assert escalate_long_stay(*base, "human", None, 60) == base
+    assert escalate_long_stay(*base, "human", 600, 0) == base                 # 0 = off
+    assert escalate_long_stay(*base, "animal", 600, 60) == base
+    rec, reason, evidence = escalate_long_stay(*base, "human", 60, 60)
+    assert rec == "Escalate" and "1 min 00 s" in reason and "Recommended at first: Notify" in reason
+    assert evidence[-1].startswith("time in zone")
+    assert format_stay(42) == "42 s" and format_stay(3725) == "1 h 02 min"
+
+
+def test_work_time_schedule_rules():
+    from datetime import datetime as dt
+    from nexguard.decision_engine import work_time_active, work_time_settings
+    day = {"work_time": {"enabled": True, "start": "08:00", "end": "17:00", "days": [0, 1, 2, 3, 4]}}
+    assert work_time_active(dt(2026, 11, 30, 15, 47), day)            # Monday 15:47
+    assert not work_time_active(dt(2026, 11, 30, 17, 0), day)         # the end is not included
+    assert not work_time_active(dt(2026, 11, 29, 10, 0), day)         # Sunday
+    off = {"work_time": {**day["work_time"], "enabled": False}}
+    assert not work_time_active(dt(2026, 11, 30, 15, 47), off)        # switched off during work time
+    night = {"work_time": {"enabled": True, "start": "22:00", "end": "06:00", "days": [0]}}
+    assert work_time_active(dt(2026, 11, 30, 23, 0), night)           # Monday night
+    assert work_time_active(dt(2026, 12, 1, 5, 0), night)             # ...until Tuesday 06:00
+    assert not work_time_active(dt(2026, 12, 1, 23, 0), night)        # Tuesday night: not a work day
+    assert work_time_settings({"work_time_mode": True})["enabled"]    # older configs keep working

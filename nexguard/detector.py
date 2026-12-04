@@ -32,6 +32,7 @@ from .decision_engine import (
     RESPONSES, AccessRecords, EntryEvent, category_of, recommend, should_report_entry,
 )
 from .secure_store import DEFAULT_DATA_DIR, ROOT, SecureStore
+from .clips import ClipRecorder
 from .sources import open_reader, resolve_source
 
 CONFIG_DIR = ROOT / "config"
@@ -66,6 +67,9 @@ class TrackState:
     last_seen: float = 0.0          # elapsed seconds; old tracks are forgotten (live streams run for days)
     last_anchor: tuple = (0.0, 0.0)
     last_height: float = 0.0
+    # zone -> the reported event of this person, followed while they stay (time in zone and
+    # the second snapshot). Moves with the history when the tracker gives the person a new ID.
+    stays: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -147,6 +151,56 @@ def person_in_zone(box, zone_px: np.ndarray, overlap: float = 0.2) -> bool:
     return overlap > 0 and area > 0 and area_inside(box, zone_px.tolist()) >= overlap * area - 1e-6
 
 
+# A door zone: the 4 corners of a door frame. Its two lowest corners are the threshold on the floor.
+DOOR_BEYOND = 0.6    # feet up to this share of the door's height beyond the threshold: through the door
+DOOR_FRONT = 0.1     # feet this little in front of the threshold: on it (boxes are not exact)
+DOOR_TALLER = 1.3    # a person this much taller than the door is in front of it, closer to the camera
+
+
+def door_frame(px):
+    """(top-left, top-right, bottom-left, bottom-right) of a door drawn with 4 corners."""
+    pts = sorted(((float(x), float(y)) for x, y in px), key=lambda p: p[1])
+    (tl, tr), (bl, br) = sorted(pts[:2]), sorted(pts[2:])
+    return tl, tr, bl, br
+
+
+def _x_at(a, b, y):
+    return a[0] if b[1] == a[1] else a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1])
+
+
+def person_in_door(box, px) -> bool:
+    """A person is in a door when they stand in its opening: feet on the threshold or just beyond
+    it (going through), between the door posts, at the size of a person at the door. Someone
+    walking past in front of the door has their feet lower in the picture (closer to the camera)
+    and looks taller than the door, so they are not in it."""
+    tl, tr, bl, br = door_frame(px)
+    door_h = ((bl[1] - tl[1]) + (br[1] - tr[1])) / 2
+    if door_h <= 0 or len(px) != 4:
+        return False
+    x1, y1, x2, y2 = box
+    ax, ay = anchor_point(box)
+    k = min(1.0, max(0.0, (ax - bl[0]) / (br[0] - bl[0]))) if br[0] != bl[0] else 0.5
+    threshold_y = bl[1] + (br[1] - bl[1]) * k
+    if not threshold_y - DOOR_BEYOND * door_h <= ay <= threshold_y + DOOR_FRONT * door_h:
+        return False
+    left, right = _x_at(tl, bl, ay), _x_at(tr, br, ay)
+    if not left <= ax <= right or (y2 - y1) > DOOR_TALLER * door_h:
+        return False
+    return max(0.0, min(x2, right) - max(x1, left)) >= 0.5 * (x2 - x1)
+
+
+def in_zone(box, z: dict, overlap: float = 0.2) -> bool:
+    """Area zones (on the floor) and door zones (a door frame no one should go through)."""
+    return person_in_door(box, z["_px"]) if z.get("kind") == "door" else person_in_zone(box, z["_px"], overlap)
+
+
+def draw_door(draw, px, color=(0, 0, 255)):
+    """A door: posts and top in a thin line, the threshold in a thick one."""
+    tl, tr, bl, br = [tuple(int(v) for v in p) for p in door_frame(px)]
+    cv2.polylines(draw, [np.array([bl, tl, tr, br], np.int32)], False, color, 2)
+    cv2.line(draw, bl, br, color, 5)
+
+
 def is_partial(box, w, h, margin=4) -> bool:
     x1, y1, x2, y2 = box
     return x1 <= margin or y1 <= margin or x2 >= w - margin or y2 >= h - margin
@@ -169,11 +223,11 @@ class YoloTracker:
         from ultralytics import YOLO          # imported here so tests don't need it
         self.model = YOLO(model_name)
         self.conf, self.imgsz = conf, imgsz
-        # Keep the model's human/animal/vehicle categories available to the pipeline. The
-        # phone class is retained only so the false-positive suppression below can remove a
-        # phone-sized box that duplicates a person's box; it is never reported as an entry.
+        # Only people matter for restricted zones (animals and vehicles are never reported), so
+        # the AI looks for nothing else. The phone class is kept only so the false-positive
+        # suppression below can remove a phone-sized box that duplicates a person's box.
         self.wanted = [i for i, n in self.model.names.items()
-                       if category_of(n) is not None or n == "cell phone"]
+                       if category_of(n) == "human" or n == "cell phone"]
 
     def __call__(self, frame) -> list[Detection]:
         res = self.model.track(frame, persist=True, classes=self.wanted, conf=self.conf,
@@ -234,8 +288,11 @@ class Pipeline:
                  warmup_seconds: float = 0.0, dedupe_seconds: float = 3.0,
                  blur_people: bool = False, run_tag: str | None = None,
                  on_event: Callable[[EntryEvent], None] | None = None,
-                 forget_seconds: float = 60.0, handoff_seconds: float = 1.5):
+                 forget_seconds: float = 60.0, handoff_seconds: float = 1.5,
+                 camera: str = "", zone_ids: list[str] | None = None):
         self.cfg, self.records, self.store = cfg, records, store
+        self.camera = camera                  # the camera's name, shown with its events
+        self.zone_ids = set(zone_ids or [])   # the zones this camera watches (empty: all)
         self.warmup, self.dedupe, self.blur = warmup_seconds, dedupe_seconds, blur_people
         self.forget, self._next_prune = forget_seconds, forget_seconds
         self.handoff = handoff_seconds
@@ -260,9 +317,10 @@ class Pipeline:
         if zones is not None:
             self.zones = zones
 
-    @staticmethod
-    def _zones_in_pixels(cfg, w, h) -> list[dict]:
-        zones = [{**z, "_px": zone_to_pixels(z["polygon"], w, h)} for z in cfg["zones"]]
+    def _zones_in_pixels(self, cfg, w, h) -> list[dict]:
+        chosen = [z for z in cfg["zones"] if z.get("id") in self.zone_ids]
+        # a camera whose chosen zones were all deleted watches every zone rather than none
+        zones = [{**z, "_px": zone_to_pixels(z["polygon"], w, h)} for z in (chosen or cfg["zones"])]
         for z in zones:
             if len(z["_px"]) < 3 or not z.get("id") or not z.get("name"):
                 raise ValueError(f"zone {z.get('id')!r} needs an id, a name and at least 3 corners")
@@ -350,8 +408,11 @@ class Pipeline:
                 cv2.fillPoly(overlay, [z["_px"]], (0, 0, 255))
             cv2.addWeighted(overlay, 0.15, draw, 0.85, 0, draw)
         for z in self.zones:
-            cv2.polylines(draw, [z["_px"]], True, (0, 0, 255), 2)
-            cv2.putText(draw, z["name"], tuple(z["_px"][0] + [5, 20]),
+            if z.get("kind") == "door":
+                draw_door(draw, z["_px"])
+            else:
+                cv2.polylines(draw, [z["_px"]], True, (0, 0, 255), 2)
+            cv2.putText(draw, ("DOOR: " if z.get("kind") == "door" else "") + z["name"], tuple(z["_px"][0] + [5, 20]),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
 
         frame_counts = Counter()
@@ -388,14 +449,18 @@ class Pipeline:
             frame_counts[cat] += 1
             ax, ay = anchor_point(d.box)
             for z in self.zones:
-                if not person_in_zone(d.box, z["_px"], overlap):
+                if not in_zone(d.box, z, overlap):
                     st.outside_seen.add(z["id"])
                     st.inside_streak[z["id"]] = 0
                     since = st.outside_since.setdefault(z["id"], elapsed_s)
                     if elapsed_s - since >= cfg.get("reentry_seconds", 2.0):
                         st.reported_zones.discard(z["id"])        # really left: a new entry may be reported
+                        if z["id"] in st.stays:                   # still in view: the second picture shows them leaving
+                            self._end_stay(st, z["id"], "left", clean_shot=(clean, z, d, stable, cat))
                     continue
                 st.outside_since.pop(z["id"], None)
+                if z["id"] in st.stays:
+                    self._still_inside(st.stays[z["id"]], z, d, stable, cat, elapsed_s, clean)
                 if in_warmup and z["id"] not in st.outside_seen and z["id"] not in st.reported_zones:
                     st.reported_zones.add(z["id"])                # already there during warm-up: background
                     self.ignored_background += 1
@@ -417,6 +482,9 @@ class Pipeline:
                                                max(1.0, d.box[3] - d.box[1]), d.track_id, d.box))
                 ev = self._make_event(z, d, st, stable, cat, ts, clean)
                 new_events.append(ev)
+                if self.store:
+                    st.stays[z["id"]] = {"event_id": ev.event_id, "entered": st.inside_since[z["id"]],
+                                         "last_inside": elapsed_s, "shot2": False, "written": -1.0}
 
             color = CATEGORY_COLORS[cat]
             x1, y1, x2, y2 = [int(v) for v in d.box]
@@ -426,6 +494,11 @@ class Pipeline:
             cv2.rectangle(draw, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
             cv2.putText(draw, label, (x1 + 2, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
             cv2.circle(draw, (int(ax), int(ay)), 4, color, -1)
+
+        for st in self.tracks.values():          # out of sight for a while: they left
+            if st.stays and elapsed_s - st.last_seen >= max(2.0, cfg.get("reentry_seconds", 2.0)):
+                for zid in list(st.stays):
+                    self._end_stay(st, zid, "left")
 
         hud = (f"{ts:%Y-%m-%d %H:%M:%S}  humans:{frame_counts['human']}"
                + ("  [warm-up]" if in_warmup else ""))
@@ -439,6 +512,54 @@ class Pipeline:
         self.banners = [b for b in self.banners if b[2] > 0]
         return new_events, draw
 
+    # ------------------------------------------------------------ time in zone
+    STAY_WRITE_EVERY = 5.0                      # seconds between time-in-zone updates
+
+    def _still_inside(self, f: dict, z, d, stable, cat, elapsed_s: float, clean):
+        f["last_inside"] = elapsed_s
+        stay = elapsed_s - f["entered"]
+        shot = None
+        if not f["shot2"] and stay >= self.cfg.get("second_snapshot_seconds", 2):
+            f["shot2"] = True
+            shot = self._evidence_jpeg(clean, z, d, stable, cat, d.conf)
+        limit = self.cfg.get("stay_escalate_seconds", 60) or math.inf
+        if shot or stay - f["written"] >= self.STAY_WRITE_EVERY or (f["written"] < limit <= stay):
+            f["written"] = stay
+            self.store.record_stay(f["event_id"], stay, "inside", shot)
+
+    def _end_stay(self, st: TrackState, zone_id: str, state: str, clean_shot=None):
+        f = st.stays.pop(zone_id)
+        shot = None
+        if clean_shot and not f["shot2"]:
+            shot = self._evidence_jpeg(*clean_shot, clean_shot[2].conf)
+        self.store.record_stay(f["event_id"], f["last_inside"] - f["entered"], state, shot)
+
+    def finish(self):
+        """Monitoring ends: people still inside get their time so far ("stopped")."""
+        for st in self.tracks.values():
+            for zid in list(st.stays):
+                self._end_stay(st, zid, "stopped")
+
+    def _evidence_jpeg(self, clean, z, d, stable, cat, conf) -> bytes | None:
+        """Snapshot: the frame (people already blurred if asked) with the zone and the person's box."""
+        snap = clean.copy()
+        x1, y1, x2, y2 = [int(v) for v in d.box]
+        if z.get("kind") == "door":
+            draw_door(snap, z["_px"])
+        else:
+            cv2.polylines(snap, [z["_px"]], True, (0, 0, 255), 2)
+        cv2.putText(snap, ("DOOR: " if z.get("kind") == "door" else "") + z["name"], tuple(z["_px"][0] + [5, 20]), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        color = CATEGORY_COLORS[cat]
+        cv2.rectangle(snap, (x1, y1), (x2, y2), color, 3)
+        # label above the box, or inside it when the box touches the top of the image
+        label = f"#{d.track_id} {stable} {conf:.0%}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        top = y1 - th - 8 if y1 >= th + 8 else max(0, y1)
+        cv2.rectangle(snap, (x1, top), (x1 + tw + 8, top + th + 8), color, -1)
+        cv2.putText(snap, label, (x1 + 4, top + th + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        ok, jpg = cv2.imencode(".jpg", snap, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return jpg.tobytes() if ok else None
+
     def _make_event(self, z, d, st, stable, cat, ts, clean) -> EntryEvent:
         t0 = time.perf_counter()
         self.n_events += 1
@@ -450,21 +571,10 @@ class Pipeline:
         ev.recommendation, ev.reason, ev.evidence = recommend(ev, z, self.records, self.cfg)
         assert ev.recommendation in RESPONSES
         if self.store:
-            snap = clean.copy()
-            x1, y1, x2, y2 = [int(v) for v in d.box]
-            cv2.polylines(snap, [z["_px"]], True, (0, 0, 255), 2)
-            cv2.putText(snap, z["name"], tuple(z["_px"][0] + [5, 20]), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-            color = CATEGORY_COLORS[cat]
-            cv2.rectangle(snap, (x1, y1), (x2, y2), color, 3)
-            # label above the box, or inside it when the box touches the top of the image
-            label = f"#{d.track_id} {stable} {ev.mean_confidence:.0%}"
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-            top = y1 - th - 8 if y1 >= th + 8 else max(0, y1)
-            cv2.rectangle(snap, (x1, top), (x1 + tw + 8, top + th + 8), color, -1)
-            cv2.putText(snap, label, (x1 + 4, top + th + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            ok, jpg = cv2.imencode(".jpg", snap, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            ev.snapshot = self.store.save_snapshot(ev.event_id, jpg.tobytes()) if ok else ""
+            jpg = self._evidence_jpeg(clean, z, d, stable, cat, ev.mean_confidence)
+            ev.snapshot = self.store.save_snapshot(ev.event_id, jpg) if jpg else ""
         ev.recorded_at = datetime.now().isoformat(timespec="seconds")
+        ev.camera = self.camera
         ev.latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         if self.store:
             self.store.append("events.log", asdict(ev))
@@ -477,13 +587,24 @@ class Pipeline:
 
 
 # ---------------------------------------------------------------- zone tool
-def draw_zone(source):
+def wants_mirror(src, choice: str = "auto") -> bool:
+    """Mirror view, as in the browser: a computer's own camera (a webcam index such as 0) is
+    flipped like a mirror, so your right hand is on the right of the picture. Security cameras
+    (RTSP/HTTP streams) and video files are used as filmed. `choice`: auto | on | off."""
+    if choice in ("on", "off"):
+        return choice == "on"
+    return isinstance(src.target, int)
+
+
+def draw_zone(source, mirror: str = "auto"):
     src = resolve_source(source)
     reader = open_reader(src)
     ok, frame = reader.read(timeout=20)
     reader.release()
     if not ok:
         sys.exit("Could not read a frame from the source.")
+    if wants_mirror(src, mirror):                # the zone is drawn on the picture the detector analyses
+        frame = cv2.flip(frame, 1)
     h, w = frame.shape[:2]
     pts = []
 
@@ -531,6 +652,40 @@ def open_video_writer(path: str, fps: float, size: tuple, log: Callable[[str], N
         writer.release()
     raise SystemExit(f"Cannot write the video file {path}"
                      + (": this OpenCV has no WebM encoder, use an .mp4 file name." if webm else "."))
+
+
+class LiveFeed:
+    """The camera's latest annotated picture for the dashboard's video wall (encrypted, only the
+    last one is kept). Written a few times per second, and only while someone is watching it."""
+
+    def __init__(self, store: SecureStore, cam_id: str, fps: float = 5.0, width: int = 960):
+        self.store, self.cam_id, self.every, self.width = store, cam_id, 1.0 / fps, width
+        self._checked = self._last = -1e9
+        self._wanted = False
+
+    def offer(self, frame, now: float | None = None):
+        now = time.monotonic() if now is None else now
+        if now - self._checked >= 1.0:              # is anyone watching? (checked once a second)
+            self._checked, self._wanted = now, self.store.live_wanted(self.cam_id)
+        if not self._wanted or now - self._last < self.every:
+            return False
+        self._last = now
+        h, w = frame.shape[:2]
+        if w > self.width:
+            frame = cv2.resize(frame, (self.width, round(h * self.width / w)), interpolation=cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        if ok:
+            try:
+                self.store.save_live(self.cam_id, jpg.tobytes())
+            except OSError:
+                return False
+        return bool(ok)
+
+    def close(self):
+        try:
+            self.store.drop_live(self.cam_id)
+        except (OSError, ValueError):
+            pass
 
 
 class FileWatcher:
@@ -588,19 +743,28 @@ def run(args):
     src = resolve_source(args.source)
     reader = open_reader(src)
     live = src.live
+    mirror = wants_mirror(src, args.mirror)
     warmup = args.warmup if args.warmup is not None else (cfg.get("warmup_seconds", 0) if live else 0)
     start = datetime.fromisoformat(args.start_time) if (args.start_time and not live) else datetime.now()
 
     store = SecureStore(args.data)
     detect = YoloTracker(model_name, cfg["detection_confidence"], imgsz)
+    camera_id, camera_name = getattr(args, "camera_id", None), getattr(args, "camera_name", None) or ""
+    zone_ids = [z for z in (getattr(args, "zones", None) or "").split(",") if z]
+    run_tag = f"{camera_id}-{datetime.now():%Y%m%d-%H%M%S}" if camera_id else None   # unique per camera
     pipe = Pipeline(cfg, load_records(args.access_records), store, warmup_seconds=warmup,
                     dedupe_seconds=cfg.get("dedupe_seconds", 3), blur_people=args.blur_people,
-                    on_event=lambda ev: print(
+                    run_tag=run_tag, camera=camera_name, zone_ids=zone_ids,
+                    on_event=lambda ev: recorder.start(ev.event_id, clock["t"]) or print(
                         f"{'[ALERT]' if ev.recommendation in ('Notify', 'Escalate') else '[event]'} "
                         f"{ev.event_id} {ev.timestamp} {ev.category}/{ev.detected_class} -> "
                         f"{ev.recommendation}: {ev.reason}", flush=True))
     writer = None
+    live_feed = LiveFeed(store, camera_id) if camera_id else None    # video wall in the dashboard
+    clock = {"t": 0.0}                                                  # video time, for the event clips
+    recorder = ClipRecorder(store.save_clip)
     print(f"NexGuard detector: {'LIVE' if live else 'file'} source, model {model_name}, imgsz {imgsz}"
+          + (", mirror view" if mirror else "")
           + (f", warm-up {warmup:.0f} s" if warmup else ""), flush=True)
 
     t_start, frame_idx, last_status = time.time(), 0, time.time()
@@ -614,6 +778,8 @@ def run(args):
                 if live:
                     continue                       # reader is reconnecting
                 break
+            if mirror:                             # built-in camera: like a mirror (right hand on the right)
+                frame = cv2.flip(frame, 1)
             if live:
                 ts, elapsed = datetime.now(), time.time() - t_start
             else:
@@ -623,14 +789,18 @@ def run(args):
             # admin changes to zones / access records apply without a restart
             reload_changed(watcher, pipe, cfg_path, log=lambda m: print(m, flush=True))
 
+            clock["t"] = elapsed
             _, annotated = pipe.process(frame, ts, elapsed, detect(frame))
+            recorder.add(annotated, elapsed)                # 5 s before and 10 s after each event
+            if live_feed:
+                live_feed.offer(annotated)
             if args.save_video:
                 if writer is None:
                     h, w = annotated.shape[:2]
                     writer = open_video_writer(args.save_video, reader.fps, (w, h))
                 writer.write(annotated)
             if args.show:
-                cv2.imshow("NexGuard", annotated)
+                cv2.imshow(f"NexGuard - {camera_name}" if camera_name else "NexGuard", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
             frame_idx += 1
@@ -641,6 +811,10 @@ def run(args):
     except KeyboardInterrupt:
         pass
     finally:
+        pipe.finish()
+        recorder.finish_all()
+        if live_feed:
+            live_feed.close()
         reader.release()
         if writer:
             writer.release()
@@ -674,8 +848,14 @@ def main():
     p.add_argument("--save-video", help="also save an annotated video (NOT encrypted): .mp4 (H.264) or .webm, both play in browsers")
     p.add_argument("--blur-people", action="store_true", help="blur people in snapshots and video")
     p.add_argument("--draw-zone", action="store_true", help="click on the first frame to create a zone")
+    p.add_argument("--mirror", choices=["auto", "on", "off"], default="auto",
+                   help="flip left/right like a mirror. auto (default): on for this computer's camera "
+                        "(--source 0), off for security cameras and video files")
+    p.add_argument("--camera-id", help="camera id from the Cameras page (makes event ids unique per camera)")
+    p.add_argument("--camera-name", help="camera name shown with its events, e.g. 'Server room door'")
+    p.add_argument("--zones", help="comma-separated zone ids this camera watches (default: all zones)")
     args = p.parse_args()
-    draw_zone(args.source) if args.draw_zone else run(args)
+    draw_zone(args.source, args.mirror) if args.draw_zone else run(args)
 
 
 if __name__ == "__main__":

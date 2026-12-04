@@ -15,22 +15,22 @@
   "zones": [
     {
       "id": "server-room",
-      "name": "Server Room",
+      "name": "Demo Restricted Area",
       "polygon": [
         [
-          0.45,
-          0.55
+          0.5,
+          0.05
         ],
         [
           0.98,
-          0.55
+          0.05
         ],
         [
           0.98,
           0.98
         ],
         [
-          0.45,
+          0.5,
           0.98
         ]
       ],
@@ -41,37 +41,24 @@
         ]
       ],
       "requires_access_record": true,
-      "animal_response": "Notify"
-    },
-    {
-      "id": "zone-2",
-      "name": "New zone 2",
-      "polygon": [
-        [
-          0.0164,
-          0.0577
-        ],
-        [
-          0.2873,
-          0.0439
-        ],
-        [
-          0.2905,
-          0.9216
-        ],
-        [
-          0.0117,
-          0.9271
-        ]
-      ],
-      "permitted_hours": [
-        [
-          "08:00",
-          "18:00"
-        ]
-      ],
-      "requires_access_record": true,
-      "animal_response": "Notify"
+      "animal_response": "Notify",
+      "kind": "area",
+      "work_time_allowed": false
     }
-  ]
+  ],
+  "reminder_minutes": 5.0,
+  "stay_escalate_seconds": 60.0,
+  "second_snapshot_seconds": 2.0,
+  "work_time": {
+    "enabled": false,
+    "start": "08:00",
+    "end": "18:00",
+    "days": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ]
+  }
 }

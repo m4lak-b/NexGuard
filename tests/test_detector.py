@@ -496,3 +496,124 @@ def test_confirm_seconds_zero_means_three_frames():
     assert not entry_confirmed(2, 5.0, cfg)            # 2 frames, even 5 s apart: not yet
     assert entry_confirmed(3, 0.0, cfg)
     assert entry_confirmed(2, 0.2, {**cfg, "confirm_seconds": 0.1})   # the shortcut, when turned on
+
+
+def test_time_in_zone_and_second_snapshot_are_recorded(tmp_path):
+    """The detector follows a reported person: second picture after 2 s, time in zone, then 'left'."""
+    from nexguard.secure_store import SecureStore
+    store = SecureStore(tmp_path)
+    pipe = Pipeline({**CFG, "second_snapshot_seconds": 2, "stay_escalate_seconds": 60}, AccessRecords([]), store=store)
+    inside = [[person(400, 1)] for _ in range(25 * 4)]        # 4 s in the zone
+    outside = [[person(100, 1)] for _ in range(25 * 3)]       # then walks out
+    events = run(pipe, inside + outside)
+    assert len(events) == 1
+    stay = store.stays()[events[0].event_id]
+    assert stay["state"] == "left" and 3.7 <= stay["seconds"] <= 4.0
+    assert store.load_snapshot(stay["snapshot2"]).startswith(b"\xff\xd8")
+    pipe2 = Pipeline(CFG, AccessRecords([]), store=SecureStore(tmp_path / "b"))
+    ev2 = run(pipe2, [[person(400, 1)] for _ in range(10)])
+    pipe2.finish()                                           # monitoring stopped while inside
+    assert pipe2.store.stays()[ev2[0].event_id]["state"] == "stopped"
+
+
+def test_computer_camera_is_mirrored_security_cameras_are_not():
+    from nexguard.detector import wants_mirror
+    assert wants_mirror(resolve_source("0"))                          # built-in camera: like a mirror
+    assert not wants_mirror(resolve_source("rtsp://cam/stream"))      # security camera: as filmed
+    assert not wants_mirror(resolve_source("campus_clip.mp4"))        # recorded video: as filmed
+    assert not wants_mirror(resolve_source("0"), "off")
+    assert wants_mirror(resolve_source("rtsp://cam/stream"), "on")
+
+
+def test_camera_watches_only_its_zones_and_names_its_events():
+    """A camera from the Cameras page: its events carry its name; it watches only its zones."""
+    left = {**CFG["zones"][0], "id": "left", "name": "Left", "polygon": [[0, 0], [0.4, 0], [0.4, 1], [0, 1]]}
+    cfg = {**CFG, "zones": CFG["zones"] + [left]}
+    walk = [[person(100 + 30 * i, 1)] for i in range(18)]      # walks from the left zone into the right one
+    pipe = Pipeline(cfg, AccessRecords([]), camera="Gate", zone_ids=["z"])
+    events = run(pipe, walk)
+    assert [(e.zone_id, e.camera) for e in events] == [("z", "Gate")]
+    assert [z["id"] for z in pipe.zones] == ["z"]
+    gone = Pipeline(cfg, AccessRecords([]), zone_ids=["deleted"])   # its zones were deleted: watches all
+    run(gone, walk[:2])
+    assert [z["id"] for z in gone.zones] == ["z", "left"]
+
+
+# ---------------------------------------------------------------- door zones
+DOOR_CFG = {**CFG, "zones": [{**CFG["zones"][0], "id": "door", "name": "Back door", "kind": "door",
+                              # door frame: top at y 0.2, threshold on the floor at y 0.8 (480 px: 96 → 384)
+                              "polygon": [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]]}]}
+
+
+def walker(cx, feet_y, height, tid=1):
+    return Detection((cx - height * 0.18, feet_y - height, cx + height * 0.18, feet_y), "person", 0.9, tid)
+
+
+def test_person_going_through_a_door_is_reported():
+    # walks up to the door (towards it, away from the camera) and through it
+    frames = [[walker(320, y, 260 - (440 - y) * 0.4)] for y in (470, 455, 440, 420, 400, 385, 370, 355, 340, 330)]
+    events = run(Pipeline(DOOR_CFG, AccessRecords([])), frames)
+    assert len(events) == 1 and events[0].zone_id == "door"
+
+
+def test_walking_past_in_front_of_a_door_is_not_an_entry():
+    # crosses the picture closer to the camera: feet below the threshold, taller than the door
+    frames = [[walker(60 + 40 * i, 460, 420)] for i in range(14)]
+    assert run(Pipeline(DOOR_CFG, AccessRecords([])), frames) == []
+    # and further from the camera, beside the door (not between its posts)
+    frames = [[walker(80 + 10 * i, 330, 200)] for i in range(10)]
+    assert run(Pipeline(DOOR_CFG, AccessRecords([])), frames) == []
+
+
+def test_door_geometry():
+    from nexguard.detector import person_in_door
+    door = zone_to_pixels(DOOR_CFG["zones"][0]["polygon"], W, H)
+    assert person_in_door(walker(320, 384, 250).box, door)            # on the threshold
+    assert person_in_door(walker(320, 300, 180).box, door)            # just beyond: going through
+    assert not person_in_door(walker(320, 470, 300).box, door)        # in front, closer to the camera
+    assert not person_in_door(walker(320, 384, 420).box, door)        # much taller than the door: in front
+    assert not person_in_door(walker(200, 384, 250).box, door)        # beside the door
+
+
+def test_live_feed_writes_pictures_only_while_someone_watches(tmp_path):
+    from nexguard.detector import LiveFeed
+    from nexguard.secure_store import SecureStore
+    store = SecureStore(tmp_path)
+    feed = LiveFeed(store, "cam-1", fps=5, width=320)
+    assert feed.offer(frame(), now=0) is False and store.load_live("cam-1") is None   # nobody watching
+    store.want_live("cam-1")
+    assert feed.offer(frame(), now=1.0) is True
+    assert feed.offer(frame(), now=1.1) is False                                       # at most 5 per second
+    t, jpeg = store.load_live("cam-1")
+    import cv2
+    assert cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape[1] == 320   # made smaller
+    feed.close()
+    assert store.load_live("cam-1") is None
+
+
+def test_event_clip_has_5_seconds_before_and_10_after():
+    from nexguard.clips import ClipRecorder, unpack
+    saved = {}
+    rec = ClipRecorder(lambda eid, data: saved.__setitem__(eid, data), fps=8, width=160)
+    t = 0.0
+    while t < 20:                                   # 25 fps video for 20 s, an entry at 8 s
+        if abs(t - 8) < 1e-9:
+            rec.start("EVT-1", t)
+        rec.add(frame(), t)
+        t = round(t + 0.04, 2)
+    pictures, entry = unpack(saved["EVT-1"])
+    times = [p[0] for p in pictures]
+    assert -5.01 <= times[0] <= -4.7 and 9.6 <= times[-1] <= 10.01          # 5 s before, 10 s after
+    assert times[entry] >= 0 > times[entry - 1] and 100 <= len(pictures) <= 125  # ≈8 pictures per second
+    assert all(j.startswith(b"\xff\xd8") for _, j in pictures)
+
+
+def test_clip_container_rejects_bad_uploads():
+    import pytest as _pytest
+    from nexguard.clips import ClipError, pack, unpack
+    jpeg = bytes.fromhex("ffd8ffe000104a46494600010100000100010000ffd9")
+    good = pack([(-1.0, jpeg), (0.0, jpeg)], 1)
+    assert unpack(good) == ([(-1.0, jpeg), (0.0, jpeg)], 1)
+    for bad in [b"hello", good[:-3], good.replace(b'"entry":1', b'"entry":9'), pack([(0.0, b"GIF89a")], 0)]:
+        with _pytest.raises(ClipError):
+            unpack(bad)

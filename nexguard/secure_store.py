@@ -145,6 +145,91 @@ class SecureStore:
         except InvalidToken:
             return None
 
+    # -- video clips of events (see clips.py) ------------------------------------
+    def save_clip(self, event_id: str, clip: bytes) -> str:
+        if not SAFE_ID.match(event_id):
+            raise ValueError(f"unsafe event id for a clip: {event_id!r}")
+        name = f"{event_id}.clip.enc"
+        tmp = self.snap_dir / (name + ".tmp")
+        tmp.write_bytes(self.fernet.encrypt(clip))
+        os.replace(tmp, self.snap_dir / name)
+        return name
+
+    def load_clip(self, event_id: str) -> bytes | None:
+        if not SAFE_ID.match(event_id):
+            return None
+        return self.load_snapshot(f"{event_id}.clip.enc")
+
+    def clip_ids(self) -> set[str]:
+        """Events that have a clip (one directory listing)."""
+        try:
+            return {n[:-len(".clip.enc")] for n in os.listdir(self.snap_dir) if n.endswith(".clip.enc")}
+        except OSError:
+            return set()
+
+    # -- time in zone ------------------------------------------------------------
+    # -- live pictures for the video wall: only each camera's latest picture, never kept ---------
+    def _live(self, cam_id: str, ext: str) -> Path:
+        if not SAFE_ID.match(cam_id):
+            raise ValueError("unsafe camera id")
+        d = self.dir / "live"
+        d.mkdir(exist_ok=True)
+        return d / f"{cam_id}{ext}"
+
+    def save_live(self, cam_id: str, jpeg: bytes) -> None:
+        path = self._live(cam_id, ".jpg.enc")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(self.fernet.encrypt(jpeg))
+        os.replace(tmp, path)                     # atomic: the server never reads half a picture
+
+    def load_live(self, cam_id: str) -> tuple[int, bytes] | None:
+        """(time the picture was written in ns, JPEG) or None."""
+        path = self._live(cam_id, ".jpg.enc")
+        try:
+            t = path.stat().st_mtime_ns
+            return t, self.fernet.decrypt(path.read_bytes())
+        except (OSError, InvalidToken):
+            return None
+
+    def want_live(self, cam_id: str) -> None:
+        """Someone is looking at this camera: its detector writes pictures for a while."""
+        self._live(cam_id, ".want").touch()
+
+    def live_wanted(self, cam_id: str, within: float = 15.0) -> bool:
+        try:
+            return datetime.now().timestamp() - self._live(cam_id, ".want").stat().st_mtime < within
+        except OSError:
+            return False
+
+    def drop_live(self, cam_id: str) -> None:
+        for ext in (".jpg.enc", ".want"):
+            self._live(cam_id, ext).unlink(missing_ok=True)
+
+    def stays(self) -> dict[str, dict]:
+        """Event id -> latest time-in-zone record {seconds, state, snapshot2, updated_at}.
+        state: "inside" (still there), "left", or "stopped" (monitoring ended while inside)."""
+        out: dict[str, dict] = {}
+        for r in self.read("stays.log"):            # append-only: last record wins,
+            prev = out.get(r["event_id"], {})       # the second snapshot is kept from the first one
+            out[r["event_id"]] = {**r, "snapshot2": r.get("snapshot2") or prev.get("snapshot2", "")}
+        return out
+
+    def record_stay(self, event_id: str, seconds: float, state: str, jpeg2: bytes | None = None) -> dict:
+        """Store how long the person of an event has been in the zone, and once its second
+        snapshot (taken a moment after the entry, or as the person leaves)."""
+        with _lock:
+            has_second = bool(self.stays().get(event_id, {}).get("snapshot2"))
+        snap2 = ""
+        if jpeg2 and not has_second:
+            try:
+                snap2 = self.save_snapshot(f"{event_id}.second", jpeg2)
+            except ValueError:                       # id too long for a file name: keep the time only
+                snap2 = ""
+        record = {"event_id": event_id, "seconds": round(float(seconds), 1), "state": state,
+                  "snapshot2": snap2, "updated_at": datetime.now().isoformat(timespec="seconds")}
+        self.append("stays.log", record)
+        return record
+
     def delete_events(self, event_ids: set[str]) -> int:
         """Delete these events, their decisions and their snapshots. Returns how many were deleted."""
         with _lock:
@@ -154,10 +239,23 @@ class SecureStore:
                 return 0
             self._rewrite("events.log", [e for e in events if e["event_id"] not in event_ids])
             self._rewrite("decisions.log", [d for d in self.read("decisions.log") if d["event_id"] not in event_ids])
-            for e in drop:
-                if e.get("snapshot"):
-                    (self.snap_dir / Path(e["snapshot"]).name).unlink(missing_ok=True)
+            self._drop_extras(drop)
         return len(drop)
+
+    def _drop_extras(self, dropped: list[dict]) -> None:
+        """Snapshots and time-in-zone records of deleted events (caller holds the lock)."""
+        ids = {e["event_id"] for e in dropped}
+        stays = self.read("stays.log")
+        for s in stays:
+            if s["event_id"] in ids and s.get("snapshot2"):
+                (self.snap_dir / Path(s["snapshot2"]).name).unlink(missing_ok=True)
+        if any(s["event_id"] in ids for s in stays):
+            self._rewrite("stays.log", [s for s in stays if s["event_id"] not in ids])
+        for e in dropped:
+            if e.get("snapshot"):
+                (self.snap_dir / Path(e["snapshot"]).name).unlink(missing_ok=True)
+            if SAFE_ID.match(e["event_id"]):
+                (self.snap_dir / f"{e['event_id']}.clip.enc").unlink(missing_ok=True)
 
     # -- retention (NFR9) -------------------------------------------------------
     def purge_older_than(self, days: float) -> dict:
@@ -175,7 +273,5 @@ class SecureStore:
             self._rewrite("events.log", keep)
             decisions = [d for d in self.read("decisions.log") if d["event_id"] not in dropped]
             self._rewrite("decisions.log", decisions)
-            for e in drop:
-                if e.get("snapshot"):
-                    (self.snap_dir / Path(e["snapshot"]).name).unlink(missing_ok=True)
+            self._drop_extras(drop)
         return {"deleted_events": len(drop)}

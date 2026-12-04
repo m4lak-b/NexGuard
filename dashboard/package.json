@@ -4,11 +4,11 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "esbuild tests/browserDetection.test.ts --bundle --platform=node --outfile=.test.cjs --log-level=warning && node .test.cjs"
+    "test": "esbuild tests/browserDetection.test.ts --bundle --platform=node --outfile=.test.cjs --external:@tensorflow/tfjs --external:onnxruntime-web/webgpu --log-level=warning && node .test.cjs"
   },
   "dependencies": {
-    "@tensorflow-models/coco-ssd": "^2.2.3",
     "@tensorflow/tfjs": "^4.22.0",
+    "onnxruntime-web": "^1.31.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

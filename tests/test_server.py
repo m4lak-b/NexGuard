@@ -12,9 +12,29 @@ from pathlib import Path
 import pytest
 
 TMP = Path(tempfile.mkdtemp())
+# Fixed, synthetic credentials used only by the isolated automated tests.
+os.environ["NEXGUARD_OFFICER1_PASSWORD"] = "officer123"
+os.environ["NEXGUARD_ADMIN_PASSWORD"] = "admin123"
+os.environ["NEXGUARD_CHIEF1_PASSWORD"] = "chief123"
 os.environ["NEXGUARD_USERS"] = str(TMP / "users.json")      # isolated demo accounts
+os.environ["NEXGUARD_CAMERAS"] = str(TMP / "cameras.json")  # and camera list
+os.environ["NEXGUARD_WHATSAPP"] = str(TMP / "whatsapp.json")
 _ROOT = Path(__file__).resolve().parent.parent
-(TMP / "config.json").write_text((_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+SERVER_ROOM = {"id": "server-room", "name": "Server Room", "polygon": [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]],
+               "permitted_hours": [["08:00", "18:00"]], "requires_access_record": True, "animal_response": "Notify"}
+
+
+def shipped_config() -> str:
+    """The project's config with the user's switches reset (work time may be ON while they test)."""
+    cfg = json.loads((_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+    cfg.pop("work_time_mode", None)
+    cfg["work_time"] = {"enabled": False, "start": "08:00", "end": "18:00", "days": list(range(7))}
+    # the user may rename or delete zones while testing: the tests always have this one
+    cfg["zones"] = [SERVER_ROOM] + [z for z in cfg["zones"] if z["id"] != "server-room"]
+    return json.dumps(cfg, indent=2)
+
+
+(TMP / "config.json").write_text(shipped_config())
 os.environ["NEXGUARD_CONFIG"] = str(TMP / "config.json")    # tests never touch the real config
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -46,7 +66,7 @@ def env():
     from nexguard.server import USERS_PATH, load_users
     load_users()
     users_before = USERS_PATH.read_text()
-    yield TestClient(create_app(data)), store, data
+    yield TestClient(create_app(data, background=False)), store, data   # tests call the phone-alert check themselves
     USERS_PATH.write_text(users_before)                  # tests that change passwords undo it
 
 
@@ -186,7 +206,7 @@ def test_server_decides_browser_event_response(env, monkeypatch, tmp_path):
                                     "badge": "B-1042", "valid_until": "2026-11-25T18:00:00"}]))
     monkeypatch.setattr(server, "ACCESS_RECORDS_PATH", records)
     cfg = tmp_path / "config.json"                       # the shipped zones, whatever other tests saved
-    cfg.write_text((_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+    cfg.write_text(shipped_config())
     monkeypatch.setattr(server, "CONFIG_PATH", cfg)
     c, *_ = env
     login(c)
@@ -196,7 +216,8 @@ def test_server_decides_browser_event_response(env, monkeypatch, tmp_path):
     r = c.post("/api/events", json={**seen, "id": "EVT-B-10", "timestamp": "2026-11-25T23:00:00", "recommendation": "Ignore"})
     assert r.status_code == 201 and r.json()["recommendation"] == "Escalate"
     saved = next(e for e in c.get("/api/events").json() if e["id"] == "EVT-B-10")
-    assert saved["recommendation"] == "Escalate" and saved["zoneName"] == "Server Room" and saved["evidence"]
+    name = next(z["name"] for z in json.loads(cfg.read_text())["zones"] if z["id"] == "server-room")
+    assert saved["recommendation"] == "Escalate" and saved["zoneName"] == name and saved["evidence"]   # the server's name
     # badge swiped just before: authorized, nothing to review, nothing stored
     r = c.post("/api/events", json={**seen, "id": "EVT-B-11", "timestamp": "2026-11-25T09:00:20"})
     assert r.status_code == 200 and r.json()["reported"] is False
@@ -219,6 +240,42 @@ def test_admin_clears_events_to_review(env):
     assert [e["id"] for e in c.get("/api/events").json()] == ["EVT-T-002"]      # the decided one stays
     assert not list((data / "snapshots").iterdir())                              # EVT-T-001's snapshot is gone
     assert any(a["type"] == "events_cleared" for a in c.get("/api/audit").json())
+
+
+def test_work_time_button(env, monkeypatch, tmp_path):
+    """Admins switch work-time mode; browser entries in permitted hours are then not reported."""
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(server, "ACCESS_RECORDS_PATH", tmp_path / "access_records.json")
+    (tmp_path / "access_records.json").write_text("[]")
+    c, *_ = env
+    login(c)
+    assert c.get("/api/settings").json()["work_time_mode"] is False
+    assert c.get("/api/settings").json()["reminder_minutes"] == 5
+    assert c.put("/api/admin/work-time", json={"enabled": True}).status_code == 403   # officers can't
+    zone = json.loads(cfg.read_text())["zones"][0]
+    start = zone["permitted_hours"][0][0]
+    seen = {"zoneId": zone["id"], "zoneName": "x", "category": "human", "detectedClass": "person",
+            "meanConfidence": 0.9, "partiallyVisible": False, "appearedInside": False}
+    in_hours = f"2026-11-25T{start}:30"
+    r = c.post("/api/events", json={**seen, "id": "EVT-W-1", "timestamp": in_hours})
+    assert r.status_code == 201 and r.json()["recommendation"] == "Notify"            # no badge: tailgating
+    login(c, "admin", "admin123")
+    assert c.put("/api/admin/work-time", json={"enabled": True}).json()["work_time"]["enabled"] is True
+    assert c.get("/api/settings").json()["work_time_mode"] is True
+    assert json.loads(cfg.read_text())["zones"] == json.loads(shipped_config())["zones"]   # zones untouched
+    r = c.post("/api/events", json={**seen, "id": "EVT-W-2", "timestamp": in_hours})
+    assert r.status_code == 200 and r.json()["reported"] is False and "work time" in r.json()["reason"]
+    r = c.post("/api/events", json={**seen, "id": "EVT-W-3", "timestamp": "2026-11-25T23:30:00"})
+    assert r.status_code == 201 and r.json()["recommendation"] == "Escalate"          # after hours: still an alert
+    audit = [a for a in c.get("/api/audit").json() if a["type"] == "work_time_changed"]
+    assert len(audit) == 1 and "ON" in audit[0]["summary"] and audit[0]["actor"] == "admin"
+    c.put("/api/admin/work-time", json={"enabled": False})
+    r = c.post("/api/events", json={**seen, "id": "EVT-W-4", "timestamp": in_hours})
+    assert r.status_code == 201
+    assert all(e["recordedAt"] for e in c.get("/api/events").json() if e["id"].startswith("EVT-W"))
 
 
 def test_runtime_settings_include_zone_geometry_and_rules(env):
@@ -272,6 +329,11 @@ def test_admin_changes_zones_and_change_is_audited(env):
     log = store.read("settings.log")[-1]
     assert log["changed_by"] == "admin" and log["after"]["retention_days"] == 14
     assert c.get("/api/admin/settings/history").json()[0]["changed_by"] == "admin"
+    door = {**ZONE, "id": "back-door", "name": "Back door", "kind": "door",
+            "polygon": [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]]}
+    assert c.put("/api/admin/settings", json={"zones": [ZONE, door], "retention_days": 14}).status_code == 200
+    kinds = {z["id"]: z["kind"] for z in c.get("/api/settings").json()["zones"]}
+    assert kinds == {ZONE["id"]: "area", "back-door": "door"}                 # both kinds at once
 
 
 @pytest.mark.parametrize("bad", [
@@ -281,6 +343,8 @@ def test_admin_changes_zones_and_change_is_audited(env):
     {"permitted_hours": [["25:00", "18:00"]]},                 # not a time
     {"id": "Bad Id!"},
     {"animal_response": "Ignore everything"},
+    {"kind": "door", "polygon": [[0.1, 0.1], [0.3, 0.1], [0.35, 0.5], [0.2, 0.9], [0.1, 0.5]]},   # a door has 4 corners
+    {"kind": "window"},
 ])
 def test_invalid_zone_settings_rejected(env, bad):
     c, *_ = env
@@ -440,3 +504,477 @@ def test_lockout_memory_does_not_grow_with_made_up_usernames():
     assert lim.retry_after("officer1", "10.0.0.2") > 0     # still locked out
     now[0] += LOCKOUT_SECONDS + 61
     assert lim.retry_after("officer1", "10.0.0.1") == 0 and lim._fails == {}   # expired entries forgotten
+
+
+def test_time_in_zone_second_snapshot_and_long_stay_escalation(env):
+    """The camera sends how long the person stays; past stay_escalate_seconds (60) → Escalate."""
+    c, store, data = env
+    login(c)
+    shot = "data:image/jpeg;base64," + __import__("base64").b64encode(JPEG).decode()
+    assert c.post("/api/events/EVT-NOPE/stay", json={"seconds": 3, "state": "inside"}).status_code == 404
+    r = c.post("/api/events/EVT-T-002/stay", json={"seconds": 2.04, "state": "inside", "snapshot": shot})
+    assert r.status_code == 200 and r.json()["seconds"] == 2.0
+    e = next(e for e in c.get("/api/events").json() if e["id"] == "EVT-T-002")
+    assert e["staySeconds"] == 2.0 and e["stayState"] == "inside" and e["recommendation"] == "Notify"
+    assert e["snapshot2"] == "/api/snapshots/EVT-T-002?n=2"
+    assert c.get(e["snapshot2"]).content == JPEG
+    assert c.get("/api/snapshots/EVT-T-003?n=2").status_code == 404
+    # a later update keeps the second snapshot (sent once), and a long stay escalates
+    c.post("/api/events/EVT-T-002/stay", json={"seconds": 75, "state": "left"})
+    e = next(e for e in c.get("/api/events").json() if e["id"] == "EVT-T-002")
+    assert e["recommendation"] == "Escalate" and e["stayState"] == "left" and e["snapshot2"]
+    assert e["reason"].startswith("Stayed in the zone for 1 min 15 s") and "Notify" in e["reason"]
+    # what the officer saw counts: accepting Escalate is not an override
+    r = c.post("/api/events/EVT-T-002/decision", json={"status": "resolved", "finalDecision": "Escalate"})
+    assert r.status_code == 200 and r.json()["ai_recommendation"] == "Escalate"
+    # clearing the queue also deletes stays and second snapshots
+    c.post("/api/events/EVT-T-003/stay", json={"seconds": 5, "state": "inside", "snapshot": shot})
+    login(c, "admin", "admin123")
+    c.post("/api/admin/events/clear-review")
+    assert set(store.stays()) == {"EVT-T-002"}
+    assert sorted(p.name for p in (data / "snapshots").iterdir()) == ["EVT-T-002.second.jpg.enc"]
+
+
+class FakeWhatsApp:
+    """Stands in for Meta's WhatsApp Cloud API (graph.facebook.com)."""
+
+    def __init__(self, monkeypatch, tmp_path):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import nexguard.notify as notify
+        self.got = got = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _reply(self, code, out):
+                self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(out).encode())
+
+            def do_GET(self):
+                if self.headers["Authorization"] != "Bearer " + "T" * 30:
+                    return self._reply(401, {"error": {"code": 190, "message": "Invalid OAuth access token"}})
+                if not self.path.startswith("/1234567890?"):
+                    return self._reply(400, {"error": {"code": 100, "message": "Unsupported get request"}})
+                self._reply(200, {"verified_name": "NexGuard Security", "display_phone_number": "+1 555 0100"})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"] or 0))
+                got.append((self.path, body))
+                if self.path.endswith("/media"):
+                    return self._reply(200, {"id": "MEDIA-1"})
+                if b'"to": "15550000000"' in body:      # a number not on the allowed list
+                    return self._reply(400, {"error": {"code": 131030, "message": "Recipient not in allowed list"}})
+                self._reply(200, {"messages": [{"id": "wamid.1"}]})
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        monkeypatch.setattr(notify, "API", f"http://127.0.0.1:{self.srv.server_port}")
+        monkeypatch.setattr(notify, "WHATSAPP_PATH", tmp_path / "whatsapp.json")
+        self.path = tmp_path / "whatsapp.json"
+
+    def messages(self):
+        return [json.loads(b) for p, b in self.got if p.endswith("/messages")]
+
+    def wait(self, n):
+        deadline = datetime.now().timestamp() + 5
+        while len(self.got) < n and datetime.now().timestamp() < deadline:   # sent in the background
+            __import__("time").sleep(0.05)
+
+
+def test_whatsapp_phone_alerts(env, monkeypatch, tmp_path):
+    """New events, long-stay escalations and reminders are sent once each (fake WhatsApp)."""
+    import nexguard.notify as notify
+    wa = FakeWhatsApp(monkeypatch, tmp_path)
+    assert notify.load_settings() is None and notify.send("x") is False       # not set up: nothing sent
+    wa.path.write_text(json.dumps({"access_token": "T" * 30, "phone_number_id": "1234567890",
+                                   "recipients": ["212612345678"], "business": "NexGuard Security"}))
+    c, store, _ = env
+    login(c)
+    assert c.get("/api/settings").json()["whatsapp"] == {"configured": True, "business": "NexGuard Security", "phones": 1}
+    alerts = c.app.state.phone_alerts
+    assert alerts.check() == []                                  # events already there: no flood
+    e = event(4, rec="Notify")
+    e["snapshot"] = store.save_snapshot(e["event_id"], JPEG)
+    e["camera"] = "Server room door"
+    store.append("events.log", e)
+    assert alerts.check() == [("new", "EVT-T-004")]
+    assert alerts.check() == []
+    store.record_stay("EVT-T-004", 61, "inside")
+    assert alerts.check() == [("escalated", "EVT-T-004")]
+    later = datetime.now().timestamp() + 5 * 60 + 1
+    due = alerts.check(now=later)                                # every event still waiting after 5 min
+    assert sorted(due) == [("reminder", f"EVT-T-00{i}") for i in range(1, 5)]
+    assert ("reminder", "EVT-T-004") not in alerts.check(now=later + 60)    # again only after 5 more min
+    wa.wait(7)                                                   # picture upload + 6 messages
+    assert len(wa.got) == 7
+    assert wa.got[0][0] == "/1234567890/media" and b"image/jpeg" in wa.got[0][1] and JPEG in wa.got[0][1]
+    msgs = wa.messages()
+    assert msgs[0]["type"] == "image" and msgs[0]["image"]["id"] == "MEDIA-1" and msgs[0]["to"] == "212612345678"
+    assert "Server room door" in msgs[0]["image"]["caption"]
+    assert all(m["type"] == "text" for m in msgs[1:])
+    assert any("Escalate" in m["text"]["body"] for m in msgs[1:])
+    wa.srv.shutdown()
+
+
+def test_whatsapp_template_for_phones_that_did_not_write(monkeypatch, tmp_path):
+    """With a message template, alerts are sent with it (one line), then the picture."""
+    import nexguard.notify as notify
+    wa = FakeWhatsApp(monkeypatch, tmp_path)
+    s = {"access_token": "T" * 30, "phone_number_id": "1234567890", "recipients": ["212612345678"],
+         "send_snapshot": True, "template": "nexguard_alert", "template_language": "fr"}
+    assert notify.send_all("🚨 Escalate\nPerson in Server Room", JPEG, s)[0]["ok"]
+    m = wa.messages()
+    assert m[0]["type"] == "template" and m[0]["template"]["language"] == {"code": "fr"}
+    assert m[0]["template"]["components"][0]["parameters"][0]["text"] == "🚨 Escalate · Person in Server Room"
+    assert m[1]["type"] == "image"
+    wa.srv.shutdown()
+
+
+def test_chief_of_security_switches_work_time_officers_cannot(env, monkeypatch, tmp_path):
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    c, *_ = env
+    login(c)
+    assert c.put("/api/admin/work-time", json={"enabled": True}).status_code == 403
+    assert login(c, "chief1", "chief123").json()["role"] == "chief"
+    assert c.put("/api/admin/work-time", json={"enabled": True}).json()["work_time"]["enabled"] is True
+    changed = c.get("/api/settings").json()["work_time_changed"]
+    assert changed["by"] == "chief1"
+    assert c.get("/api/admin/settings").status_code == 403          # zones stay admin-only
+    c.put("/api/admin/work-time", json={"enabled": False})
+
+
+def test_alert_timings_are_set_in_settings(env, monkeypatch, tmp_path):
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    c, *_ = env
+    login(c, "admin", "admin123")
+    s = c.get("/api/admin/settings").json()
+    assert s["stay_escalate_seconds"] == 60 and s["second_snapshot_seconds"] == 2 and s["reminder_minutes"] == 5
+    r = c.put("/api/admin/settings", json={"zones": s["zones"], "retention_days": 30, "stay_escalate_seconds": 90,
+                                           "second_snapshot_seconds": 3, "reminder_minutes": 10})
+    assert r.status_code == 200
+    saved = json.loads(cfg.read_text())
+    assert (saved["stay_escalate_seconds"], saved["second_snapshot_seconds"], saved["reminder_minutes"]) == (90, 3, 10)
+    assert c.get("/api/settings").json()["stay_escalate_seconds"] == 90
+    assert c.put("/api/admin/settings", json={"zones": s["zones"], "retention_days": 30,
+                                              "second_snapshot_seconds": 0}).status_code == 422
+
+
+def test_cameras_added_managed_and_watched_together_by_high_ranks(env):
+    """Several cameras, each with its own detector (a stand-in here), started and stopped by the
+    admin or the chief of security; officers only see them. Passwords are never shown."""
+    import sys
+    import time as _t
+    c, *_ = env
+    cams = c.app.state.cameras
+    fake = ("import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n"
+            "print('NexGuard detector: LIVE source', flush=True)\n"
+            "print('[ALERT] EVT-1 -> Escalate', flush=True)\n"
+            "time.sleep(30)\n")
+    commands = []
+    cams.command = lambda cam: commands.append(cam) or [sys.executable, "-c", fake]
+    login(c)
+    r = c.get("/api/cameras").json()
+    assert r["canControl"] is False and [x["name"] for x in r["cameras"]] == ["Built-in camera"]
+    assert "address" not in r["cameras"][0]
+    assert c.post("/api/cameras", json={"name": "Door", "kind": "local"}).status_code == 403
+    assert c.post("/api/cameras/cam-builtin/start").status_code == 403
+    login(c, "chief1", "chief123")
+    zone = c.get("/api/settings").json()["zones"][0]["id"]
+    for bad in ["--help", "0; rm -rf /", "file.mp4", "ftp://cam"]:
+        assert c.post("/api/cameras", json={"name": "X", "kind": "network", "address": bad}).status_code == 422
+    assert c.post("/api/cameras", json={"name": "built-in CAMERA", "kind": "local", "index": 1}).status_code == 422
+    r = c.post("/api/cameras", json={"name": "Server room door", "location": "Floor 1", "kind": "network",
+                                     "address": "rtsp://admin:secret@10.0.0.5:554/stream", "zones": [zone, "nope"],
+                                     "show": False})
+    assert r.status_code == 201
+    door = r.json()
+    assert door["label"] == "network camera 10.0.0.5:554" and door["zones"] == [zone]
+    assert door["address"] == "rtsp://admin:•••@10.0.0.5:554/stream" and "secret" not in json.dumps(door)
+    # both cameras watched at the same time
+    assert c.post(f"/api/cameras/{door['id']}/start").json()["running"]
+    assert c.post("/api/cameras/cam-builtin/start").json()["running"]
+    assert c.post(f"/api/cameras/{door['id']}/start").status_code == 409            # already watched
+    same = c.post("/api/cameras", json={"name": "Copy", "kind": "local", "index": 0}).json()
+    r = c.post(f"/api/cameras/{same['id']}/start")
+    assert r.status_code == 409 and "Built-in camera" in r.json()["detail"]          # one camera, one detector
+    deadline = _t.time() + 5
+    while _t.time() < deadline and not all(x.get("events") for x in c.get("/api/cameras").json()["cameras"][:2]):
+        _t.sleep(0.05)
+    listed = {x["name"]: x for x in c.get("/api/cameras").json()["cameras"]}
+    assert listed["Server room door"]["state"] == "running" and listed["Server room door"]["events"] == 1
+    assert listed["Built-in camera"]["state"] == "running" and listed["Built-in camera"]["started_by"] == "chief1"
+    # editing keeps the saved address (and password) when it is left out, and restarts the camera
+    r = c.put(f"/api/cameras/{door['id']}", json={"name": "Server door", "kind": "network",
+                                                  "address": door["address"], "zones": [], "show": False})
+    assert r.status_code == 200 and r.json()["running"] and r.json()["name"] == "Server door"
+    assert commands[-1]["source"] == "rtsp://admin:secret@10.0.0.5:554/stream" and commands[-1]["name"] == "Server door"
+    assert json.loads(cams.path.read_text())[1]["watching"] is True                  # watched again after a restart
+    st = c.post(f"/api/cameras/{door['id']}/stop").json()
+    assert not st["running"] and st["state"] == "stopped" and st["stopped_by"] == "chief1"
+    assert c.delete("/api/cameras/cam-builtin").json() == {"removed": "cam-builtin"}  # also stops it
+    assert not any(p.running() for p in cams.procs.values())
+    login(c, "admin", "admin123")
+    kinds = [a["type"] for a in c.get("/api/audit").json()]
+    for k in ["camera_added", "camera_changed", "camera_started", "camera_stopped", "camera_removed"]:
+        assert k in kinds
+    # a detector that fails gives a plain reason, not program output
+    cams.command = lambda cam: [sys.executable, "-c", "import sys; print('Could not read a frame'); sys.exit(1)"]
+    c.post(f"/api/cameras/{door['id']}/start")
+    deadline = _t.time() + 5
+    while c.get("/api/cameras").json()["cameras"][0]["running"] and _t.time() < deadline:
+        _t.sleep(0.05)
+    st = c.get("/api/cameras").json()["cameras"][0]
+    assert st["state"] == "failed" and st["message"].startswith("The camera could not be opened")
+    cams.path.unlink()
+
+
+def test_camera_command_names_the_camera_and_its_zones(env):
+    c, *_ = env
+    cmd = c.app.state.cameras.command({"id": "cam-1", "name": "Gate", "source": "1", "zones": ["a", "b"], "show": False})
+    assert cmd[cmd.index("--camera-name") + 1] == "Gate" and cmd[cmd.index("--zones") + 1] == "a,b"
+    assert cmd[cmd.index("--source") + 1] == "1" and "--show" not in cmd
+
+
+def test_admin_connects_whatsapp_from_settings(env, monkeypatch, tmp_path):
+    wa = FakeWhatsApp(monkeypatch, tmp_path)
+    c, *_ = env
+    ok = {"phone_number_id": "1234567890", "access_token": "T" * 30, "recipients": ["+212 612-345-678"]}
+    login(c, "chief1", "chief123")
+    assert c.put("/api/admin/whatsapp", json=ok).status_code == 403                  # admin only
+    login(c, "admin", "admin123")
+    assert c.put("/api/admin/whatsapp", json={**ok, "recipients": ["12"]}).status_code == 422
+    assert c.put("/api/admin/whatsapp", json={**ok, "access_token": "bad token!"}).status_code == 422
+    r = c.put("/api/admin/whatsapp", json={**ok, "access_token": "W" * 30})          # Meta refuses it
+    assert r.status_code == 422 and "access token" in r.json()["detail"]
+    r = c.put("/api/admin/whatsapp", json={**ok, "phone_number_id": "999999"})
+    assert r.status_code == 422 and "Phone number ID" in r.json()["detail"]
+    r = c.put("/api/admin/whatsapp", json={**ok, "recipients": ["+212 612 345 678", "+1 555 000 0000"]})
+    d = r.json()
+    assert r.status_code == 200 and d["configured"] and d["business"] == "NexGuard Security (+1 555 0100)"
+    assert d["recipients"] == ["+212612345678", "+15550000000"]
+    assert d["results"][0] == {"to": "+212612345678", "ok": True, "error": None}
+    assert not d["results"][1]["ok"] and "allowed" in d["results"][1]["error"]
+    saved = json.loads(wa.path.read_text())
+    assert saved["recipients"] == ["212612345678", "15550000000"] and saved["access_token"] == "T" * 30
+    # change the phones only: the token is kept
+    r = c.put("/api/admin/whatsapp", json={"recipients": ["+212612345678"]})
+    assert r.status_code == 200 and json.loads(wa.path.read_text())["access_token"] == "T" * 30
+    assert c.post("/api/admin/whatsapp/test").json()["results"][0]["ok"]
+    login(c)                                                    # officers: no phone numbers, no token
+    assert c.get("/api/settings").json()["whatsapp"] == {"configured": True, "business": "NexGuard Security (+1 555 0100)", "phones": 1}
+    login(c, "admin", "admin123")
+    assert c.delete("/api/admin/whatsapp").json() == {"configured": False}
+    assert not wa.path.exists()
+    wa.srv.shutdown()
+
+
+def test_work_time_schedule_and_switch(env, monkeypatch, tmp_path):
+    """Work time has its own hours; it can be switched off at any moment, also inside them."""
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(server, "ACCESS_RECORDS_PATH", tmp_path / "access_records.json")
+    (tmp_path / "access_records.json").write_text("[]")
+    c, *_ = env
+    login(c, "chief1", "chief123")
+    r = c.put("/api/admin/work-time", json={"enabled": True, "start": "09:00", "end": "12:00", "days": [0, 1, 2, 3, 4]})
+    wt = r.json()["work_time"]
+    assert (wt["start"], wt["end"], wt["days"], wt["enabled"]) == ("09:00", "12:00", [0, 1, 2, 3, 4], True)
+    assert "work_time_mode" not in json.loads(cfg.read_text())                 # the new format replaces it
+    assert c.put("/api/admin/work-time", json={"enabled": True, "start": "9h"}).status_code == 422
+    assert c.put("/api/admin/work-time", json={"enabled": True, "days": [7]}).status_code == 422
+    zone = json.loads(cfg.read_text())["zones"][0]
+    seen = {"zoneId": zone["id"], "zoneName": "x", "category": "human", "detectedClass": "person",
+            "meanConfidence": 0.9, "partiallyVisible": False, "appearedInside": False}
+    # Wednesday 25 Nov 2026: 10:00 is work time, 14:00 is not (zone open 08:00-18:00, no badge)
+    r = c.post("/api/events", json={**seen, "id": "EVT-S-1", "timestamp": "2026-11-25T10:00:00"})
+    assert r.json()["reported"] is False and "work time (09:00–12:00)" in r.json()["reason"]
+    assert c.post("/api/events", json={**seen, "id": "EVT-S-2", "timestamp": "2026-11-25T14:00:00"}).status_code == 201
+    # Saturday: not a work day
+    assert c.post("/api/events", json={**seen, "id": "EVT-S-3", "timestamp": "2026-11-28T10:00:00"}).status_code == 201
+    # switched off during work time: reported again, the schedule is kept
+    wt = c.put("/api/admin/work-time", json={"enabled": False}).json()["work_time"]
+    assert wt["enabled"] is False and wt["start"] == "09:00"
+    assert c.post("/api/events", json={**seen, "id": "EVT-S-4", "timestamp": "2026-11-25T10:00:00"}).status_code == 201
+
+
+def test_video_wall_pictures_are_encrypted_and_only_made_while_watched(env):
+    """Live Detection shows each camera's latest picture: written by its detector only while
+    someone looks at it, encrypted on disk, and removed when the camera stops."""
+    c, store, data = env
+    cams = c.app.state.cameras
+    assert c.get("/api/cameras/cam-builtin/frame").status_code == 401            # login needed
+    login(c)
+    assert not store.live_wanted("cam-builtin")
+    r = c.get("/api/cameras/cam-builtin/frame")
+    assert r.status_code == 204 and store.live_wanted("cam-builtin")           # nothing yet; now wanted
+    store.save_live("cam-builtin", JPEG)                                        # what the detector does
+    assert JPEG not in (data / "live" / "cam-builtin.jpg.enc").read_bytes()      # encrypted
+    r = c.get("/api/cameras/cam-builtin/frame")
+    assert r.status_code == 200 and r.content == JPEG and r.headers["content-type"] == "image/jpeg"
+    t = r.headers["X-Frame-Time"]
+    assert c.get(f"/api/cameras/cam-builtin/frame?since={t}").status_code == 204   # nothing newer
+    assert c.get("/api/cameras/nope/frame").status_code == 404
+    login(c, "chief1", "chief123")
+    c.post("/api/cameras/cam-builtin/stop")
+    assert not (data / "live" / "cam-builtin.jpg.enc").exists()
+    cams.path.unlink(missing_ok=True)
+
+
+def test_no_alert_during_work_time_even_after_the_zone_hours(env, monkeypatch, tmp_path):
+    """The user's case: work time 08:00-23:00 is ON, the zone is open 08:00-18:00, someone walks
+    in at 19:18 on a Monday: staff at work, no alert. A zone kept watched during work time alerts."""
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    shipped = json.loads(shipped_config())
+    shipped["work_time"] = {"enabled": True, "start": "08:00", "end": "23:00", "days": [0, 1, 2, 3, 4]}
+    shipped["zones"] = [SERVER_ROOM, {**SERVER_ROOM, "id": "vault-door", "name": "Vault door", "kind": "door",
+                                      "work_time_allowed": False}]
+    cfg.write_text(json.dumps(shipped))
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(server, "ACCESS_RECORDS_PATH", tmp_path / "access_records.json")
+    (tmp_path / "access_records.json").write_text("[]")
+    c, *_ = env
+    login(c)
+    seen = {"zoneName": "x", "category": "human", "detectedClass": "person", "meanConfidence": 0.9,
+            "partiallyVisible": False, "appearedInside": False, "timestamp": "2026-11-30T19:18:00"}
+    r = c.post("/api/events", json={**seen, "id": "EVT-WT-1", "zoneId": "server-room"})
+    assert r.status_code == 200 and r.json()["reported"] is False and "work time" in r.json()["reason"]
+    r = c.post("/api/events", json={**seen, "id": "EVT-WT-2", "zoneId": "vault-door"})
+    assert r.status_code == 201 and r.json()["recommendation"] == "Escalate"
+    assert [z["work_time_allowed"] for z in c.get("/api/settings").json()["zones"]] == [True, False]
+
+
+def test_event_clips_are_stored_encrypted_played_and_deleted_with_the_event(env):
+    from nexguard.clips import pack
+    c, store, data = env
+    login(c)
+    clip = pack([(-0.5, JPEG), (0.0, JPEG), (0.5, JPEG)], 1)
+    assert c.post("/api/events/EVT-T-002/clip", content=b"not a clip").status_code == 422
+    assert c.post("/api/events/EVT-NOPE/clip", content=clip).status_code == 404
+    assert c.post("/api/events/EVT-T-002/clip", content=clip).status_code == 201
+    assert c.post("/api/events/EVT-T-002/clip", content=clip).status_code == 409        # once
+    assert clip not in (data / "snapshots" / "EVT-T-002.clip.enc").read_bytes()          # encrypted
+    ev = next(e for e in c.get("/api/events").json() if e["id"] == "EVT-T-002")
+    assert ev["clip"] == "/api/clips/EVT-T-002"
+    assert c.get(ev["clip"]).content == clip
+    assert c.get("/api/clips/EVT-T-001").status_code == 404
+    login(c, "admin", "admin123")
+    c.post("/api/admin/events/clear-review")
+    assert not (data / "snapshots" / "EVT-T-002.clip.enc").exists()
+
+
+def test_clip_downloads_as_a_video(env):
+    import cv2
+    import numpy as np
+    from nexguard.clips import pack
+    c, store, _ = env
+    login(c)
+    frames = [cv2.imencode(".jpg", np.full((120, 160, 3), i * 20, np.uint8))[1].tobytes() for i in range(8)]
+    store.save_clip("EVT-T-003", pack([(i / 8 - 0.5, f) for i, f in enumerate(frames)], 4))
+    r = c.get("/api/clips/EVT-T-003?format=mp4")
+    assert r.status_code == 200 and r.headers["content-type"] == "video/mp4" and len(r.content) > 500
+    assert "attachment" in r.headers["content-disposition"]
+
+
+def test_daily_report_page_whatsapp_and_schedule(env, monkeypatch, tmp_path):
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    wa = FakeWhatsApp(monkeypatch, tmp_path)
+    c, store, _ = env
+    login(c)
+    assert c.get("/api/reports/daily").status_code == 403                    # chief and admin
+    login(c, "chief1", "chief123")
+    c.post("/api/events/EVT-T-001/decision", json={"status": "resolved", "finalDecision": "Escalate"})
+    store.append("maintenance.log", {"type": "camera_problem", "username": "NexGuard", "camera": "Gate",
+                                     "message": "The camera could not be opened.", "changed_at": "2026-11-25T23:10:00"})
+    r = c.get("/api/reports/daily?day=2026-11-25").json()
+    assert r["total"] == 3 and r["by_recommendation"]["Escalate"] == 1 and r["resolved"] == 1 and r["waiting"] == 2
+    assert r["escalations"][0]["decision"] == "Escalate" and r["cameras"][0]["what"] == "problem"
+    assert r["schedule"] == {"enabled": False, "time": "07:00"} and r["whatsapp"] is False
+    page = c.get("/api/reports/daily/page?day=2026-11-25")
+    assert page.status_code == 200 and "Daily report" in page.text and "Print / Save as PDF" in page.text
+    assert c.get("/api/reports/daily?day=yesterday").status_code == 422
+    assert c.post("/api/reports/daily/send?day=2026-11-25").status_code == 409      # WhatsApp not connected
+    wa.path.write_text(json.dumps({"access_token": "T" * 30, "phone_number_id": "1234567890", "recipients": ["212612345678"]}))
+    assert c.post("/api/reports/daily/send?day=2026-11-25").json()["results"][0]["ok"]
+    body = wa.messages()[-1]["text"]["body"]
+    assert "NexGuard daily report · 25/11/2026" in body and "3 entries" in body and "Gate" in body
+    # every day at 07:00: yesterday's report, once
+    assert c.put("/api/reports/schedule", json={"enabled": True, "time": "07:00"}).json() == {"enabled": True, "time": "07:00"}
+    due = c.app.state.report_due
+    assert due(datetime(2026, 11, 26, 6, 59)) is None
+    assert str(due(datetime(2026, 11, 26, 7, 0))) == "2026-11-25"
+    store.append("maintenance.log", {"type": "daily_report_sent", "username": "NexGuard", "day": "2026-11-25",
+                                     "changed_at": "2026-11-26T07:00:00"})
+    assert due(datetime(2026, 11, 26, 9, 0)) is None
+    wa.srv.shutdown()
+
+
+def test_floor_plan_picture_and_markers(env, monkeypatch, tmp_path):
+    import nexguard.server as server
+    cfg = tmp_path / "config.json"
+    cfg.write_text(shipped_config())
+    monkeypatch.setattr(server, "CONFIG_PATH", cfg)
+    c, store, data = env
+    login(c)
+    assert c.get("/api/floorplan").json() == {"markers": [], "image": False, "canEdit": False}
+    assert c.put("/api/floorplan/image", content=JPEG).status_code == 403
+    login(c, "chief1", "chief123")
+    assert c.put("/api/floorplan/image", content=b"<svg/>").status_code == 422
+    assert c.put("/api/floorplan/image", content=JPEG).json() == {"image": True}
+    assert JPEG not in (data / "floorplan.img.enc").read_bytes()
+    r = c.get("/api/floorplan/image")
+    assert r.content == JPEG and r.headers["content-type"] == "image/jpeg"
+    markers = [{"kind": "camera", "id": "cam-builtin", "x": 0.2, "y": 0.3}, {"kind": "zone", "id": "server-room", "x": 0.6, "y": 0.5}]
+    assert c.put("/api/floorplan", json={"markers": markers}).json()["markers"] == markers
+    assert c.put("/api/floorplan", json={"markers": [{**markers[0], "x": 1.5}]}).status_code == 422
+    login(c)
+    assert c.get("/api/floorplan").json()["markers"] == markers
+
+
+def test_camera_problems_are_logged_once(env):
+    import sys
+    import time as _t
+    c, store, _ = env
+    cams = c.app.state.cameras
+    cams.command = lambda cam: [sys.executable, "-c", "import sys; print('Could not read a frame'); sys.exit(1)"]
+    login(c, "chief1", "chief123")
+    c.post("/api/cameras/cam-builtin/start")
+    deadline = _t.time() + 5
+    while cams.procs["cam-builtin"].running() and _t.time() < deadline:
+        _t.sleep(0.05)
+    c.app.state.check_cameras()
+    c.app.state.check_cameras()
+    problems = [m for m in store.read("maintenance.log") if m.get("type") == "camera_problem"]
+    assert len(problems) == 1 and problems[0]["camera"] == "Built-in camera" and "could not be opened" in problems[0]["message"]
+    cams.path.unlink(missing_ok=True)
+
+
+def test_first_launch_generates_unique_passwords_without_environment(tmp_path, monkeypatch, capsys):
+    import re
+    import nexguard.server as server
+    monkeypatch.setattr(server, "USERS_PATH", tmp_path / "users.json")
+    monkeypatch.setattr(server, "DEMO_PASSWORDS", {})
+    users = server.load_users()
+    printed = capsys.readouterr().out
+    passwords = dict(re.findall(r"Initial password for (\w+): (\S+)", printed))
+    assert set(passwords) == {"officer1", "chief1", "admin"}
+    assert len(set(passwords.values())) == 3
+    assert all(len(password) >= 16 for password in passwords.values())
+    for name, password in passwords.items():
+        assert server.verify_password(password, users[name]["password"])
+        assert password not in (tmp_path / "users.json").read_text()
+    assert not server.verify_password("officer123", users["officer1"]["password"])
+    assert not server.verify_password("admin123", users["admin"]["password"])
