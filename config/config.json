@@ -4,7 +4,7 @@
   "detection_confidence": 0.35,
   "uncertain_confidence": 0.55,
   "confirm_frames": 3,
-  "confirm_seconds": 0.1,
+  "confirm_seconds": 0,
   "reentry_seconds": 2.0,
   "zone_overlap": 0.2,
   "badge_window_seconds": 30,

@@ -81,12 +81,13 @@ class RecentAlert:
 
 
 def entry_confirmed(streak: int, inside_for: float, cfg: dict) -> bool:
-    """A crossing is confirmed after `confirm_frames` analysed frames inside the zone, or after
-    2 frames that span at least `confirm_seconds`. The second rule matters when few frames are
-    analysed per second (slow computer, live stream): someone walking through a doorway zone may
-    be inside for only 2 analysed frames, which would otherwise never confirm."""
+    """A crossing is confirmed after `confirm_frames` analysed frames inside the zone, or, when
+    `confirm_seconds` is above 0, after 2 frames that span at least that long. The second rule
+    helps when few frames are analysed per second (slow computer, live stream): someone walking
+    through a doorway zone may be inside for only 2 analysed frames. 0 = always `confirm_frames`."""
+    seconds = cfg.get("confirm_seconds", 0.1) or 0
     return (streak >= cfg["confirm_frames"]
-            or (streak >= 2 and inside_for >= cfg.get("confirm_seconds", 0.1) - 1e-6))  # 5.8 - 5.7 < 0.1
+            or (seconds > 0 and streak >= 2 and inside_for >= seconds - 1e-6))  # 5.8 - 5.7 < 0.1
 
 
 # ---------------------------------------------------------------- geometry

@@ -517,6 +517,20 @@ def create_app(data_dir: str | Path = DEFAULT_DATA_DIR, secure_cookies: bool = F
                 "source": f"browser ({user['username']})"})
         return {"ok": True, "id": ev.id, "reported": True, "recommendation": ev.recommendation, "reason": ev.reason}
 
+    @app.post("/api/admin/events/clear-review")
+    def clear_review_queue(user: dict = Depends(admin_only)):
+        """Delete every event that has no final decision yet (pending or on hold), with its
+        snapshot, e.g. after testing. Resolved events stay in Decision History."""
+        with write_lock:
+            decisions = latest_decisions()
+            undecided = {e["event_id"] for e in store.read("events.log")
+                         if (decisions.get(e["event_id"]) or {}).get("status") != "resolved"}
+            deleted = store.delete_events(undecided)
+            store.append("maintenance.log", {"type": "events_cleared", "username": user["username"],
+                                             "changed_at": datetime.now().isoformat(timespec="seconds"),
+                                             "deleted_events": deleted})
+        return {"deleted_events": deleted}
+
     @app.get("/api/snapshots/{event_id}")
     def snapshot(event_id: str, user: dict = Depends(current_user)):
         ev = next((e for e in store.read("events.log") if e["event_id"] == event_id), None)
@@ -611,6 +625,15 @@ def create_app(data_dir: str | Path = DEFAULT_DATA_DIR, secure_cookies: bool = F
                 "event_id": None,
                 "summary": "Restricted-zone settings updated",
                 "details": {"before": change.get("before"), "after": change.get("after")},
+            })
+        for change in store.read("maintenance.log"):
+            entries.append({
+                "type": "events_cleared",
+                "timestamp": change.get("changed_at", ""),
+                "actor": change.get("username", "unknown"),
+                "event_id": None,
+                "summary": f"Events to review cleared: {change.get('deleted_events', 0)} undecided events deleted",
+                "details": change,
             })
         for change in store.read("accounts.log"):
             entries.append({

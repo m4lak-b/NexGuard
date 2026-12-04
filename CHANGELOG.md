@@ -2,7 +2,7 @@
 
 ## 1.4.0 – 27 November 2026: test with this computer's camera, in any browser
 
-Tests: 106 Python (was 105), 10 dashboard (the dashboard suite had been removed).
+Tests: 108 Python (was 105), 13 dashboard (the dashboard suite had been removed).
 
 ### Browser detection is back, as a camera test
 The Live Detection page has a **📷 Use my camera** button again (and **🎞 Test with a video file**),
@@ -26,6 +26,25 @@ Checked in Chrome with a camera clip for 20 s each, with the browser reporting p
 reporting one picture and then none, reporting timestamp 0, and not reporting at all: boxes on
 screen the whole time in every case (2–3 people, AI 15–30 fps), and events saved with snapshots.
 Safari itself could not be automated here; please try it there.
+
+### After the first test (same day)
+- **"NOT saved, the server could not be reached"**: the server running then had been started before
+  this update and rejected the new events as incomplete (HTTP 422). The dashboard now also sends the
+  fields older servers need, and shows the server's real answer (not running, logged out, or its
+  error message) instead of always "could not be reached".
+- **People and non-human things**: all 80 COCO classes are recognised and drawn by kind: person
+  (blue), animal (orange), vehicle (purple), other object (grey, can be hidden), with counters for each.
+  Only people create events. A phone held up to the camera is now shown as a phone.
+- **AI speed**: a choice between Accurate (mobilenet_v2, ~27 ms a picture on an M1 Pro, up to ~35 fps)
+  and Fast (lite_mobilenet_v2, ~18 ms, up to ~60 fps, 217 instead of 248 people found over 120 frames
+  of the demo clip). The camera is asked for 60 pictures a second; the status line shows the camera's
+  real rate. The "AI … fps" figure sometimes showed 0 while the AI was working; fixed.
+- **Alerts need 3 frames**: `confirm_seconds` is now 0 in `config.json`, so the 2-frame shortcut is off
+  and an entry needs 3 analysed frames in the zone (Python and browser). 0 now means "off".
+- **Clear events to review** (admins): deletes undecided events and their snapshots, keeps decided
+  ones, and is recorded in the audit log (`POST /api/admin/events/clear-review`).
+
+Tests: 108 Python, 13 dashboard.
 
 ### Other
 - On a Mac, the built-in camera is chosen rather than a nearby iPhone (Continuity Camera); a camera

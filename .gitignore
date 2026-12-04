@@ -1,6 +1,7 @@
 .venv/
 data/
 config/users.json
+config/access_records.json
 *.pt
 __pycache__/
 .pytest_cache/
@@ -8,3 +9,4 @@ dashboard/node_modules/
 dashboard/.test.cjs
 .DS_Store
 .ruff_cache/
+data-backup-*/

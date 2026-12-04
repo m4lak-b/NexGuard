@@ -57,7 +57,7 @@ export interface EntryEvent {
   latencyMs?: number;    // detector: crossing → recommendation (NFR1)
 }
 interface AuditEntry {
-  type: "event_created" | "decision" | "settings_changed" | "password_changed";
+  type: "event_created" | "decision" | "settings_changed" | "password_changed" | "events_cleared";
   timestamp: string;
   actor: string;
   event_id: string | null;
@@ -350,7 +350,25 @@ function Dashboard(props: NexGuardProps & { me: Me | null; onMe: (me: Me) => voi
         {page === "events" && (
           <>
             <section style={S.card}>
-              <h2 style={S.h2}>Events to Review</h2>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 14 }}>
+                <h2 style={{ ...S.h2, margin: 0 }}>Events to Review</h2>
+                {server && props.me?.role === "admin" && queue.length > 0 &&
+                  <button data-testid="clear-review" style={{ ...S.btn("secondary"), marginLeft: "auto", color: "#B42318" }} onClick={async () => {
+                    if (!window.confirm(`Delete all ${queue.length} events waiting for review, with their snapshots? ` +
+                      "Events with a final decision stay in Decision History. This cannot be undone.")) return;
+                    const r = await fetch("/api/admin/events/clear-review", { method: "POST" }).catch(() => null);
+                    if (!r?.ok) {
+                      alert(!r ? "Not cleared: the NexGuard server is not running. Start it with ./start.sh."
+                        : r.status === 404 || r.status === 405 ? "Not cleared: the NexGuard server is an old version. Stop it (Ctrl+C) and run ./start.sh again."
+                        : `Not cleared: ${await errorText(r)}`);
+                      return;
+                    }
+                    const { deleted_events } = await r.json();
+                    setNotice(`${deleted_events} events deleted from Events to Review.`);
+                    setTimeout(() => setNotice(""), 6000);
+                    void refresh();
+                  }}>🗑 Clear events to review</button>}
+              </div>
               {queue.length === 0 ? <p style={{ color: "#667085" }}>No events waiting. Start the Python YOLO detector with <code>detect.sh --source 0</code> (or <code>detect.bat --source 0</code> on Windows).</p> : (
                 <table style={{ width: "100%", borderCollapse: "collapse" }}>
                   <thead><tr>{["Time", "Restricted zone", "Detected", "Snapshot", "AI recommendation", "Status", ""].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>

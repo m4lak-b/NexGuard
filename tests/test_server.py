@@ -209,6 +209,18 @@ def test_server_decides_browser_event_response(env, monkeypatch, tmp_path):
     assert r.json()["recommendation"] == "Request Confirmation"
 
 
+def test_admin_clears_events_to_review(env):
+    c, store, data = env
+    login(c)
+    assert c.post("/api/admin/events/clear-review").status_code == 403          # officers can't
+    c.post("/api/events/EVT-T-002/decision", json={"status": "resolved", "finalDecision": "Notify"})
+    login(c, "admin", "admin123")
+    assert c.post("/api/admin/events/clear-review").json() == {"deleted_events": 2}
+    assert [e["id"] for e in c.get("/api/events").json()] == ["EVT-T-002"]      # the decided one stays
+    assert not list((data / "snapshots").iterdir())                              # EVT-T-001's snapshot is gone
+    assert any(a["type"] == "events_cleared" for a in c.get("/api/audit").json())
+
+
 def test_runtime_settings_include_zone_geometry_and_rules(env):
     c, *_ = env
     login(c)

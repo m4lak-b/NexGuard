@@ -175,6 +175,16 @@ with a recorded clip. It works in Safari, Chrome, Edge and Firefox. Things to kn
   (start the server with `--https` for that).
 - On a Mac, the built-in FaceTime camera is chosen even when an iPhone is nearby (Continuity Camera).
   When there are several cameras, a list appears next to the buttons.
+- The AI recognises people and non-human things: animals (orange boxes), vehicles (purple) and other
+  objects such as a chair or a phone (grey; "Show other objects" turns them off). Only people create
+  events, as in the Python detector. The counters under the video show each kind.
+- **AI: Accurate** (default) analyses up to ~35 pictures a second on an M1 Pro; **AI: Fast** up to
+  ~60 but finds about 1 person in 8 fewer. The AI can't analyse more pictures than the camera sends:
+  most laptop cameras send 30 a second (the status line shows "camera … fps"), and Accurate already
+  keeps up with that. Boxes are redrawn at 60 fps in both cases.
+- Admins can empty the review queue with **🗑 Clear events to review** (on Events to Review), e.g. after
+  testing. It deletes events without a final decision and their snapshots; decided events stay in
+  Decision History, and the audit log records who cleared how many.
 - The browser only reports what the camera saw. The **server** decides the response (Escalate, Notify,
   …) with the same rules and access records as the Python detector, so the two never disagree.
 - The first start downloads the AI model (about 10 s). Without graphics acceleration the AI is slower
@@ -189,10 +199,11 @@ A person is **in the zone** when their feet (the bottom-centre of their box) are
 at least 20% of their box is (`zone_overlap`; 0 = feet only). The second rule covers people close to
 a webcam, whose feet are out of the picture, and people whose body covers part of the zone; someone
 walking in front of a thin doorway floor strip covers less than that and doesn't count.
-An entry counts when the person is in the zone for 3 analysed frames in a row, or for 2 analysed
-frames that are at least 0.1 s apart (`confirm_seconds`). The second rule matters on slower computers and live streams, where only a few
-frames are analysed per second: someone walking through a doorway zone may be inside for only 2 of
-them. On a normal camera, 3 frames take about 0.1 s, so the rule is the same. After an entry, the
+An entry counts when the person is in the zone for **3 analysed frames** in a row (`confirm_frames`),
+in the Python detector and in the browser. `confirm_seconds` (0 = off, the default) can add a
+shortcut for slow computers and live streams, where few frames are analysed per second: 2 frames at
+least that many seconds apart then also count, because someone walking through a doorway zone may be
+inside for only 2 of them. After an entry, the
 same person is reported again only after staying outside the zone for 2 s (`reentry_seconds`), so
 feet jumping across the zone edge (for example when cut off by the image border) count as one entry.
 After a reported entry, the same tracked person in the same zone has a 5-minute alert cooldown

@@ -145,6 +145,20 @@ class SecureStore:
         except InvalidToken:
             return None
 
+    def delete_events(self, event_ids: set[str]) -> int:
+        """Delete these events, their decisions and their snapshots. Returns how many were deleted."""
+        with _lock:
+            events = self.read("events.log")
+            drop = [e for e in events if e["event_id"] in event_ids]
+            if not drop:
+                return 0
+            self._rewrite("events.log", [e for e in events if e["event_id"] not in event_ids])
+            self._rewrite("decisions.log", [d for d in self.read("decisions.log") if d["event_id"] not in event_ids])
+            for e in drop:
+                if e.get("snapshot"):
+                    (self.snap_dir / Path(e["snapshot"]).name).unlink(missing_ok=True)
+        return len(drop)
+
     # -- retention (NFR9) -------------------------------------------------------
     def purge_older_than(self, days: float) -> dict:
         """Delete events, their decisions and snapshots older than `days` (by recorded_at)."""

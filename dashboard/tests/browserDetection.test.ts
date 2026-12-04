@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {
   BROWSER_CONFIG, Detection, FrameGate, Tracker, boxHoldSeconds, crossingsInFrame, personInZone,
-  suppressPhonePersonFalsePositives,
+  kindOf, suppressPhonePersonFalsePositives,
 } from "../src/browserDetection";
 
 let passed = 0;
@@ -90,7 +90,24 @@ test("walking into the zone is reported as an entry from outside", () => {
 
 test("a phone held up to the camera is not a person", () => {
   const out = suppressPhonePersonFalsePositives([person(100, 100, 200, 300, 0.5), { bbox: [100, 100, 200, 300], class: "cell phone", score: 0.7 }]);
-  assert.equal(out.length, 0);
+  assert.deepEqual(out.map(d => d.class), ["cell phone"]);
+});
+
+test("human and non-human kinds", () => {
+  assert.deepEqual(["person", "dog", "car", "chair", "cell phone"].map(kindOf), ["human", "animal", "vehicle", "object", "object"]);
+});
+
+test("a dog next to a person gets its own track and never takes the person's ID", () => {
+  const t = new Tracker();
+  t.update([person(100, 100, 300, 500), { bbox: [120, 400, 200, 200], class: "dog", score: 0.8 }], W, H, 0.35);
+  const seen = t.update([person(110, 100, 300, 500), { bbox: [130, 400, 200, 200], class: "dog", score: 0.8 }], W, H, 0.35);
+  assert.deepEqual(seen.map(s => [s.id, Object.keys(s.votes)[0]]).sort(), [[1, "person"], [2, "dog"]]);
+});
+
+test("an alert needs 3 analysed pictures in the zone, however far apart", () => {
+  const t = new Tracker(), at = [0, 1, 2], got: number[] = [];
+  at.forEach((sec, i) => { if (crossingsInFrame(t.update([person(30, 60, 300, 600)], W, H, 0.35), LEFT_STRIP, sec, BROWSER_CONFIG).length) got.push(i + 1); });
+  assert.deepEqual(got, [3]);
 });
 
 console.log(`${passed} dashboard tests passed`);

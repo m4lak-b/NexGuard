@@ -7,12 +7,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { EntryEvent, Zone } from "./NexGuardDetector";
 import {
-  BROWSER_CONFIG, FrameGate, Track, Tracker, anchorOf, boxHoldSeconds, crossingsInFrame,
-  stableClass, suppressPhonePersonFalsePositives,
+  BROWSER_CONFIG, FrameGate, Kind, MIN_SCORE, Track, Tracker, anchorOf, boxHoldSeconds, crossingsInFrame,
+  kindOf, stableClass, suppressPhonePersonFalsePositives,
 } from "./browserDetection";
-import { Detector, loadCocoSsd } from "./cocoSsd";
+import { Detector, ModelBase, loadCocoSsd } from "./cocoSsd";
 
-const BOX_COLOR = "#1570EF";                  // person boxes are blue, the zone is red
+// people are blue (the zone is red); non-human things have their own colours
+const KIND_COLOR: Record<Kind, string> = { human: "#1570EF", animal: "#F79009", vehicle: "#7A5AF8", object: "#667085" };
+const KIND_LABEL: Record<Kind, string> = { human: "person", animal: "animal", vehicle: "vehicle", object: "non-human" };
 const SNAPSHOT_MAX_WIDTH = 1280;
 const MAX_AHEAD_SECONDS = 0.1;                // boxes are moved on by the person's speed for at most this long
 // used when the server has no zones (dashboard opened without the NexGuard server)
@@ -58,7 +60,8 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
   const frameRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileUrlRef = useRef<string | null>(null);
-  const detectorRef = useRef<Promise<Detector> | null>(null);
+  const detectorRef = useRef<{ base: ModelBase; ready: Promise<Detector> } | null>(null);
+  const framesRef = useRef(0);                // pictures the camera delivered (for the camera fps)
   const trackerRef = useRef(new Tracker());
   const gateRef = useRef(new FrameGate());
   const motionRef = useRef(new Map<number, Motion>());
@@ -79,17 +82,24 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [rates, setRates] = useState({ view: 0, ai: 0 });
-  const [inView, setInView] = useState(0);
+  const [inView, setInView] = useState<Record<Kind, number>>({ human: 0, animal: 0, vehicle: 0, object: 0 });
+  const [rateCam, setRateCam] = useState(0);
+  const [base, setBase] = useState<ModelBase>(() => (localStorage.getItem("nexguard.model") as ModelBase) || "mobilenet_v2");
+  const baseRef = useRef(base); baseRef.current = base;
+  const [showObjects, setShowObjects] = useState(() => localStorage.getItem("nexguard.objects") !== "off");
+  const showObjectsRef = useRef(showObjects); showObjectsRef.current = showObjects;
   const [entries, setEntries] = useState<Entry[]>([]);
 
   const ensureModel = () => {
-    if (!detectorRef.current) {
+    const want = baseRef.current;
+    if (detectorRef.current?.base !== want) {
       setModel("loading");
-      detectorRef.current = loadCocoSsd();
-      detectorRef.current.then(d => { setModel("ready"); setBackend(d.backend); },
-        err => { console.error(err); setModel("error"); detectorRef.current = null; });
+      const ready = loadCocoSsd(want);
+      detectorRef.current = { base: want, ready };
+      ready.then(d => { if (detectorRef.current?.ready === ready) { setModel("ready"); setBackend(d.backend); } },
+        err => { console.error(err); if (detectorRef.current?.ready === ready) { setModel("error"); detectorRef.current = null; } });
     }
-    return detectorRef.current;
+    return detectorRef.current!.ready;
   };
 
   /* ---------- sources ---------- */
@@ -102,7 +112,7 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
     if (fileUrlRef.current) URL.revokeObjectURL(fileUrlRef.current);
     fileUrlRef.current = null;
     trackerRef.current.reset(); gateRef.current.reset(); motionRef.current.clear();
-    setSource(null); setRates({ view: 0, ai: 0 }); setInView(0);
+    setSource(null); setRates({ view: 0, ai: 0 }); setRateCam(0); setInView({ human: 0, animal: 0, vehicle: 0, object: 0 });
     const c = canvasRef.current; c?.getContext("2d")?.clearRect(0, 0, c.width, c.height);
   };
   useEffect(() => () => stop(), []);
@@ -117,7 +127,8 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
     const modelReady = ensureModel();               // download the AI while the camera starts
     try {
       stop();
-      const size = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      // HD, and 60 pictures a second when the camera can (most laptop cameras give 30)
+      const size = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
       let stream = await navigator.mediaDevices.getUserMedia({ audio: false,
         video: deviceId ? { ...size, deviceId: { exact: deviceId } } : { ...size, facingMode: "user" } });
       // camera names are only known after permission. On a Mac, Safari may pick an iPhone
@@ -183,7 +194,7 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
     if (frameCbRef.current) v.cancelVideoFrameCallback?.(frameCbRef.current);
     const onFrame = () => {
       if (id !== loopIdRef.current) return;
-      gateRef.current.frame(performance.now());
+      gateRef.current.frame(performance.now()); framesRef.current++;
       frameCbRef.current = v.requestVideoFrameCallback!(onFrame);
     };
     frameCbRef.current = v.requestVideoFrameCallback(onFrame);
@@ -197,7 +208,7 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
     const runStart = live ? performance.now() / 1000 : 0;
     // requestAnimationFrame stops in a background tab; a timer keeps detection going there
     const nextTick = () => new Promise(r => (document.hidden ? setTimeout(r, 0) : requestAnimationFrame(() => r(null))));
-    let count = 0, since = performance.now(), lastResult = 0;
+    let count = 0, since = performance.now(), lastResult = 0, camFrames = framesRef.current;
     while (id === loopIdRef.current) {
       if (v.ended) { setProblem(""); setEntries(e => [{ id: `end-${Date.now()}`, time: localISO(new Date()), text: "Video finished.", color: "#667085" }, ...e].slice(0, 8)); break; }
       if (v.paused || v.readyState < 2 || !v.videoWidth) {
@@ -220,20 +231,35 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
       const resultAt = performance.now() / 1000;
       if (lastResult) intervalRef.current = 0.8 * intervalRef.current + 0.2 * (resultAt - lastResult);
       lastResult = resultAt;
-      const people = suppressPhonePersonFalsePositives(predictions).filter(d => d.class === "person");
-      const seen = trackerRef.current.update(people, w, h, BROWSER_CONFIG.detectionConfidence);
+      // people (weaker boxes still keep a person already followed) and non-human things
+      const found = suppressPhonePersonFalsePositives(predictions).filter(d => {
+        const kind = kindOf(d.class);
+        return kind === "human" || (d.score >= MIN_SCORE[kind] && (kind !== "object" || showObjectsRef.current));
+      });
+      const seen = trackerRef.current.update(found, w, h, BROWSER_CONFIG.detectionConfidence);
       noteMotion(seen, capturedAt, resultAt);
 
+      // only people create alerts (the zone rules are about human entries)
       const z = zoneRef.current, poly = z.polygon.map(([x, y]) => [x * w, y * h] as [number, number]);
-      for (const t of crossingsInFrame(seen, poly, live ? capturedAt : mediaTime, BROWSER_CONFIG, runStart))
+      const people = seen.filter(t => kindOf(stableClass(t)) === "human");
+      for (const t of crossingsInFrame(people, poly, live ? capturedAt : mediaTime, BROWSER_CONFIG, runStart))
         void report(t, z, frame);
 
       const hold = boxHoldSeconds(intervalRef.current);
-      const visible = [...motionRef.current.values()].filter(m => resultAt - m.seenAt <= hold).length;
-      setInView(n => (n === visible ? n : visible));
+      const visible: Record<Kind, number> = { human: 0, animal: 0, vehicle: 0, object: 0 };
+      for (const t of trackerRef.current.tracks) {
+        const m = motionRef.current.get(t.id);
+        if (m && resultAt - m.seenAt <= hold) visible[kindOf(stableClass(t))]++;
+      }
+      setInView(n => ((Object.keys(n) as Kind[]).every(k => n[k] === visible[k]) ? n : visible));
       count++;
       const now = performance.now();
-      if (now - since >= 1000) { const ai = Math.round((count * 1000) / (now - since)); setRates(r => ({ ...r, ai })); count = 0; since = now; }
+      if (now - since >= 1000) {
+        const secs = (now - since) / 1000, ai = Math.round(count / secs);   // read now: count is reset below
+        setRates(r => ({ ...r, ai }));
+        setRateCam(Math.round((framesRef.current - camFrames) / secs));
+        count = 0; since = now; camFrames = framesRef.current;
+      }
       await sleep(0);                                   // let the page draw, then the next picture
     }
   };
@@ -264,14 +290,17 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
     ctx.fillStyle = "#D92D20"; ctx.font = `bold ${Math.max(14, w / 45)}px sans-serif`;
     ctx.fillText(z.name, pts[0][0] + 6, pts[0][1] + Math.max(18, w / 35));
   };
+  /** Person: thick blue box with a feet dot. Non-human: thinner box in its kind's colour. */
   const drawBox = (ctx: CanvasRenderingContext2D, t: Track, w: number, box: number[]) => {
-    const [x1, y1, x2, y2] = box;
-    ctx.strokeStyle = BOX_COLOR; ctx.lineWidth = Math.max(3, w / 250); ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-    const label = `#${t.id} ${stableClass(t)} ${Math.round((t.confs[t.confs.length - 1] ?? 0) * 100)}%`;
-    ctx.font = `bold ${Math.max(12, w / 55)}px sans-serif`;
-    const tw = ctx.measureText(label).width, th = Math.max(18, w / 40), top = y1 >= th ? y1 - th : Math.max(0, y1);
-    ctx.fillStyle = BOX_COLOR; ctx.fillRect(x1, top, tw + 10, th); ctx.fillStyle = "white"; ctx.fillText(label, x1 + 5, top + th * 0.75);
-    const [ax, ay] = anchorOf(box); ctx.beginPath(); ctx.arc(ax, ay, Math.max(4, w / 160), 0, Math.PI * 2); ctx.fillStyle = BOX_COLOR; ctx.fill();
+    const [x1, y1, x2, y2] = box, cls = stableClass(t), kind = kindOf(cls), color = KIND_COLOR[kind], human = kind === "human";
+    ctx.strokeStyle = color; ctx.lineWidth = human ? Math.max(3, w / 250) : Math.max(2, w / 400); ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const score = `${Math.round((t.confs[t.confs.length - 1] ?? 0) * 100)}%`;
+    const label = human ? `#${t.id} person ${score}` : `${cls} · ${KIND_LABEL[kind]} ${score}`;
+    ctx.font = `bold ${Math.max(12, w / (human ? 55 : 65))}px sans-serif`;
+    const tw = ctx.measureText(label).width, th = Math.max(16, w / (human ? 40 : 48)), top = y1 >= th ? y1 - th : Math.max(0, y1);
+    ctx.fillStyle = color; ctx.fillRect(x1, top, tw + 10, th); ctx.fillStyle = "white"; ctx.fillText(label, x1 + 5, top + th * 0.75);
+    if (!human) return;
+    const [ax, ay] = anchorOf(box); ctx.beginPath(); ctx.arc(ax, ay, Math.max(4, w / 160), 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
   };
   /** Redrawn at the screen's refresh rate: each box glides to where the model last saw the person
    *  and stays while the tracker still follows them, so it does not blink between analyses. */
@@ -323,31 +352,41 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
       id: eventId(ts), zoneId: z.id, zoneName: z.name, trackId: t.id, category: "human" as const, detectedClass: stableClass(t),
       timestamp: time, meanConfidence: +(t.confs.reduce((a, b) => a + b, 0) / Math.max(1, t.confs.length)).toFixed(3),
       partiallyVisible: t.partial, appearedInside: !t.outsideSeen, snapshot: snapshot(frame, t, z),
+      // used only by a server that does not decide browser events itself (started before 1.4.0)
+      recommendation: "Request Confirmation" as const, reason: "Detected in the browser; a security officer should verify.",
     };
     if (!server) {
       const reason = "Detected in the browser without the NexGuard server; a security officer should verify.";
-      onLocalEvent({ ...body, recommendation: "Request Confirmation", reason, evidence: [], status: "pending" });
+      onLocalEvent({ ...body, reason, evidence: [], status: "pending" });
       addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name} → Request Confirmation`, color: "#1570EF" });
       return;
     }
+    const failed = (why: string) => addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name}: NOT saved (${why})`, color: "#D92D20" });
     for (let attempt = 1; ; attempt++) {
+      let r: Response;
       try {
-        const r = await fetch("/api/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-        if (r.status === 409) return;                              // saved already
-        if (!r.ok) throw new Error(`server error ${r.status}`);
-        const res = await r.json();
-        addEntry(res.reported === false
-          ? { id: body.id, time, text: `Person #${t.id} in ${z.name}: authorized (valid badge), nothing to review`, color: "#067647" }
-          : { id: body.id, time, text: `Person #${t.id} in ${z.name} → ${res.recommendation}: ${res.reason}`, color: res.recommendation === "Escalate" ? "#D92D20" : "#1570EF" });
-        return;
-      } catch (err) {
-        if (attempt >= 3) {
-          console.error("Event not saved", err);
-          addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name}: NOT saved, the server could not be reached`, color: "#D92D20" });
-          return;
-        }
-        await sleep(1000 * attempt);
+        r = await fetch("/api/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      } catch (err) {                                              // no answer at all: retry, the server may be restarting
+        if (attempt < 3) { await sleep(1000 * attempt); continue; }
+        console.error("Event not saved", err);
+        return failed("the NexGuard server is not running; start it with start.sh");
       }
+      if (r.status === 409) return;                                // saved already
+      if (r.status === 401) return failed("you were logged out; reload the page and log in");
+      if (!r.ok) {
+        const detail = await r.json().then(j => (typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail)), () => "");
+        if (r.status >= 500 && attempt < 3) { await sleep(1000 * attempt); continue; }
+        console.error("Event rejected", r.status, detail);
+        return failed(`server answered ${r.status}${detail ? `: ${detail.slice(0, 160)}` : ""}`);
+      }
+      const res = await r.json().catch(() => ({}));
+      if (res.reported === false)
+        addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name}: authorized (valid badge), nothing to review`, color: "#067647" });
+      else if (!res.recommendation)                                // server started before 1.4.0
+        addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name} → saved as Request Confirmation. Restart the NexGuard server so it applies the zone rules.`, color: "#B54708" });
+      else
+        addEntry({ id: body.id, time, text: `Person #${t.id} in ${z.name} → ${res.recommendation}: ${res.reason}`, color: res.recommendation === "Escalate" ? "#D92D20" : "#1570EF" });
+      return;
     }
   };
 
@@ -360,7 +399,7 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
         <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>Test with this computer's camera</h2>
         <span style={{ fontSize: 13, color: "#475467" }}>{status}
-          {source && model === "ready" && <span data-testid="fps"> · display {rates.view} fps · AI {rates.ai} fps</span>}</span>
+          {source && model === "ready" && <span data-testid="fps"> · display {rates.view} fps{rateCam > 0 && <> · camera {rateCam} fps</>} · AI {rates.ai} fps</span>}</span>
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
         {source !== "camera"
@@ -373,6 +412,17 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
           onChange={e => { setCameraId(e.target.value); void startCamera(e.target.value); }}>
           {cameras.map((c, i) => <option key={c.deviceId || i} value={c.deviceId}>{c.label || `Camera ${i + 1}`}</option>)}
         </select>}
+        <select aria-label="AI model" style={select} value={base} title="Fast analyses up to about 60 pictures a second but misses about 1 person in 8"
+          onChange={e => {
+            const next = e.target.value as ModelBase; setBase(next); baseRef.current = next; localStorage.setItem("nexguard.model", next);
+            if (source === "camera") void startCamera(cameraId || undefined);
+          }}>
+          <option value="mobilenet_v2">AI: Accurate (up to ~35 fps)</option>
+          <option value="lite_mobilenet_v2">AI: Fast (up to ~60 fps)</option>
+        </select>
+        <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 14 }}>
+          <input type="checkbox" checked={showObjects} onChange={e => { setShowObjects(e.target.checked); localStorage.setItem("nexguard.objects", e.target.checked ? "on" : "off"); }} />
+          Show other objects</label>
         <select aria-label="Detection zone" style={select} value={zone.id}
           onChange={e => { setZoneId(e.target.value); localStorage.setItem("nexguard.cameraZone", e.target.value); trackerRef.current.reset(); motionRef.current.clear(); }}>
           {usable.map(z => <option key={z.id} value={z.id}>Zone: {z.name}</option>)}
@@ -382,13 +432,14 @@ export default function CameraMonitor({ zones, server, onLocalEvent }: {
         <video ref={videoRef} data-testid="video" muted playsInline autoPlay style={{ width: "100%", display: source ? "block" : "none" }} />
         <canvas ref={canvasRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
         {!source && <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#98A2B3", textAlign: "center", padding: 20 }}>
-          Press “Use my camera”, allow the camera, then move into the red zone.<br />The AI runs in this browser; events appear in Events to Review.</div>}
+          Press “Use my camera”, allow the camera, then move into the red zone.<br />The AI recognises people and non-human things (animals, vehicles, objects); people in the zone create events in Events to Review.</div>}
       </div>
       {problem && <div role="alert" style={{ color: "#D92D20", marginTop: 8, fontSize: 14 }}>{problem}</div>}
       <div style={{ display: "flex", gap: 16, marginTop: 12, alignItems: "flex-start" }}>
-        <div data-testid="count-human" style={{ border: "1px solid #EAECF0", borderLeft: "4px solid #E5484D", borderRadius: 8, padding: "8px 12px", minWidth: 130 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: "#475467", textTransform: "uppercase" }}>People in view</div>
-          <div style={{ fontSize: 22, fontWeight: 800 }}>{inView}</div></div>
+        <div data-testid="count-human" style={{ border: "1px solid #EAECF0", borderLeft: `4px solid ${KIND_COLOR.human}`, borderRadius: 8, padding: "6px 10px", minWidth: 160 }}>
+          <div style={{ fontSize: 11, fontWeight: 600, color: "#475467", textTransform: "uppercase" }}>People in view</div>
+          <div style={{ fontSize: 20, fontWeight: 800 }}>{inView.human}</div>
+        </div>
         <div style={{ flex: 1, fontSize: 14 }}>
           {entries.length === 0 ? <div style={{ color: "#667085" }}>No one has entered the zone yet. Zones and permitted hours are set in Settings.</div>
             : entries.map(e => <div key={e.id} data-testid="recent-event" style={{ padding: "4px 0", borderBottom: "1px solid #F2F4F7" }}>

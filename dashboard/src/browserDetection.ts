@@ -10,14 +10,14 @@ export interface Detection { bbox: [number, number, number, number]; class: stri
 export interface BrowserConfig {
   detectionConfidence: number;   // a new person needs this score; weaker boxes only keep a known person
   confirmFrames: number;         // in the zone for this many analysed pictures…
-  confirmSeconds: number;        // …or for 2 pictures at least this far apart
+  confirmSeconds: number;        // …or for 2 pictures at least this far apart (0 = off: always confirmFrames)
   reentrySeconds: number;        // must be outside this long before a new entry counts
   cooldownSeconds: number;       // the same person in the same zone alerts at most once in this time
   zoneOverlap: number;           // share of the box inside the zone that counts as "in" (0 = feet only)
 }
 // same values as config/config.json (detection_confidence, confirm_frames, …, alert_cooldown_seconds)
 export const BROWSER_CONFIG: BrowserConfig = {
-  detectionConfidence: 0.35, confirmFrames: 3, confirmSeconds: 0.1, reentrySeconds: 2,
+  detectionConfidence: 0.35, confirmFrames: 3, confirmSeconds: 0, reentrySeconds: 2,
   cooldownSeconds: 300, zoneOverlap: 0.2,
 };
 
@@ -39,11 +39,20 @@ export const stableClass = (t: Track) => Object.entries(t.votes).sort((a, b) => 
 /** Bottom-centre of the box = where the feet touch the ground. */
 export const anchorOf = (b: number[]) => [(b[0] + b[2]) / 2, b[3]] as const;
 
-/** Drops "person" boxes that are really a phone held up to the camera, and the phone boxes. */
+/** What the AI found: a person, or something non-human (animal, vehicle, other object). */
+export type Kind = "human" | "animal" | "vehicle" | "object";
+const ANIMALS = new Set(["bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe"]);
+const VEHICLES = new Set(["bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat"]);
+export const kindOf = (cls: string): Kind =>
+  cls === "person" ? "human" : ANIMALS.has(cls) ? "animal" : VEHICLES.has(cls) ? "vehicle" : "object";
+/** Lowest score to show something new. People: weaker boxes (down to the model's 0.2) still keep a
+ *  person already followed. Other objects need more: the model often sees "skis" or "chair" in noise. */
+export const MIN_SCORE: Record<Kind, number> = { human: 0.35, animal: 0.4, vehicle: 0.4, object: 0.5 };
+
+/** Drops "person" boxes that are really a phone held up to the camera (the phone is kept). */
 export function suppressPhonePersonFalsePositives(detections: Detection[]): Detection[] {
   const phones = detections.filter(d => d.class === "cell phone");
   return detections.filter(d => {
-    if (d.class === "cell phone") return false;
     if (d.class !== "person") return true;
     const [x1, y1, width, height] = d.bbox, person = [x1, y1, x1 + width, y1 + height];
     const personArea = Math.max(0, width) * Math.max(0, height);
@@ -186,7 +195,7 @@ export function crossingsInFrame(seen: Track[], poly: [number, number][], now: n
     }
     t.outsideSince = null;
     if (t.insideStreak++ === 0) t.insideSince = now;
-    const longEnough = t.insideStreak >= 2 && now - t.insideSince >= cfg.confirmSeconds - 1e-6;
+    const longEnough = cfg.confirmSeconds > 0 && t.insideStreak >= 2 && now - t.insideSince >= cfg.confirmSeconds - 1e-6;
     if (!t.reported && (t.insideStreak >= cfg.confirmFrames || longEnough)) { t.reported = true; t.reportedAt = now; confirmed.push(t); }
   }
   return confirmed;

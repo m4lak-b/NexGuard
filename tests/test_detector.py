@@ -487,3 +487,12 @@ def test_leaning_into_the_zone_from_the_side_is_reported_once():
     frames = [[beside]] * 40 + [[leaning]] * 250                     # then stays there for 10 s
     events = run(Pipeline(USER_ZONE, AccessRecords([])), frames)
     assert len(events) == 1 and not events[0].appeared_inside
+
+
+def test_confirm_seconds_zero_means_three_frames():
+    """config.json sets confirm_seconds to 0: an alert always needs confirm_frames (3) frames."""
+    from nexguard.detector import entry_confirmed
+    cfg = {"confirm_frames": 3, "confirm_seconds": 0}
+    assert not entry_confirmed(2, 5.0, cfg)            # 2 frames, even 5 s apart: not yet
+    assert entry_confirmed(3, 0.0, cfg)
+    assert entry_confirmed(2, 0.2, {**cfg, "confirm_seconds": 0.1})   # the shortcut, when turned on
