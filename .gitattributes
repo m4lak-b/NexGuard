@@ -1,0 +1,11 @@
+# Scripts keep the line endings their system needs, whatever the computer that checks them out
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.py   text eol=lf
+*.md   text eol=lf
+# Built dashboard, models, videos: binary or generated, never merged by hand
+dashboard/dist/** -diff linguist-generated
+*.mp4  binary
+*.onnx binary
+*.wasm binary
+*.tflite binary

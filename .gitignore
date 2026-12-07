@@ -1,0 +1,29 @@
+# ---- this installation: settings, accounts, secrets, events, keys. NEVER publish (docs/SECURITY.md) ----
+/data*/
+/config/*
+!/config/*.example.json
+*.key
+*.pem
+*.p12
+.env
+.env.*
+.claude/settings.local.json
+
+# ---- downloaded or generated (made again automatically) ----
+.venv/
+/models/
+*.pt
+dashboard/node_modules/
+dashboard/.test.cjs
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.tmp
+*.zip
+
+# ---- system files ----
+.DS_Store
+Thumbs.db
+
+# test pictures of your own rooms (scripts/collect_pictures.py): private
+/test_pictures/
