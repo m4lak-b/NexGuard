@@ -1,0 +1,4 @@
+[
+  {"zone": "server-room", "time": "2026-11-25T09:00:05", "result": "granted", "badge": "B-1042", "valid_until": "2026-11-25T18:00:00"},
+  {"zone": "server-room", "time": "2026-11-25T13:12:40", "result": "denied",  "badge": "B-2210"}
+]

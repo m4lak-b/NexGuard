@@ -1,0 +1,2 @@
+clip,expected_human,zone,notes
+clips/my_campus_clip.mp4,3,server-room,"example row: put your own clip in tests/fixtures/clips/ and count the people entering the zone by hand"
